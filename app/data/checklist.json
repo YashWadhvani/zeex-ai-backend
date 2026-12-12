@@ -1,0 +1,81 @@
+{
+  "version": "1.0.0",
+  "scoring_policy": {
+    "COVERED_AND_ANSWERED": 1.0,
+    "DISCUSSED_BUT_INCOMPLETE": 0.5,
+    "MISSED": 0.0,
+    "NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE": null
+  },
+  "activities": [
+    {
+      "id": "business_performance",
+      "order": 1,
+      "name": "Business performance",
+      "description": "Did the sales representative inquire about and understand the retailer/pharmacy's overall business performance, sales trends, footfall, or revenue trajectory?",
+      "evaluation_criteria": "Marked COVERED_AND_ANSWERED if rep asked about or reviewed store sales/performance and retailer gave a meaningful response. DISCUSSED_BUT_INCOMPLETE if briefly touched upon without clear outcome. MISSED if not brought up at all."
+    },
+    {
+      "id": "current_demand",
+      "order": 2,
+      "name": "Current demand",
+      "description": "Did the sales representative explore current customer/patient demand, seasonal trends, or prescription velocity?",
+      "evaluation_criteria": "Marked COVERED_AND_ANSWERED if customer/patient demand drivers or trends were discussed with retailer input. DISCUSSED_BUT_INCOMPLETE if mentioned superficially. MISSED if absent."
+    },
+    {
+      "id": "stock_availability",
+      "order": 3,
+      "name": "Stock availability",
+      "description": "Did the sales representative check current on-hand inventory levels, stock-outs, low-stock SKUs, or shelf availability?",
+      "evaluation_criteria": "Marked COVERED_AND_ANSWERED if stock levels/availability were checked and confirmed. DISCUSSED_BUT_INCOMPLETE if asked vaguely without SKU/level clarity. MISSED if not checked."
+    },
+    {
+      "id": "competitor_activity",
+      "order": 4,
+      "name": "Competitor activity",
+      "description": "Did the sales representative ask about or identify competitor brands, competitor pricing, schemes, or visibility in the store?",
+      "evaluation_criteria": "Marked COVERED_AND_ANSWERED if competitor brands, offers, or market activity were explored and answered. DISCUSSED_BUT_INCOMPLETE if competitor was mentioned without probing details. MISSED if ignored."
+    },
+    {
+      "id": "pricing_concerns",
+      "order": 5,
+      "name": "Pricing concerns",
+      "description": "Did the sales representative check for or address pricing, margin, MRP, wholesale rate, or credit term concerns?",
+      "evaluation_criteria": "Marked COVERED_AND_ANSWERED if pricing/margin/discount concerns were surfaced and addressed. DISCUSSED_BUT_INCOMPLETE if raised without resolution or probing. MISSED if not explored."
+    },
+    {
+      "id": "product_requirements",
+      "order": 6,
+      "name": "Product requirements",
+      "description": "Did the sales representative uncover specific product, SKU, pack-size, formulation, or new-product requirements from the retailer?",
+      "evaluation_criteria": "Marked COVERED_AND_ANSWERED if retailer product/SKU needs were specifically identified. DISCUSSED_BUT_INCOMPLETE if partially explored. MISSED if not discussed."
+    },
+    {
+      "id": "promotional_schemes",
+      "order": 7,
+      "name": "Promotional schemes",
+      "description": "Did the sales representative communicate active promotional schemes, bonus/free-goods offers, trade discounts, or display incentives?",
+      "evaluation_criteria": "Marked COVERED_AND_ANSWERED if applicable trade schemes/offers were clearly explained and acknowledged. DISCUSSED_BUT_INCOMPLETE if mentioned without details. MISSED if not communicated."
+    },
+    {
+      "id": "product_movement",
+      "order": 8,
+      "name": "Product movement",
+      "description": "Did the sales representative assess sell-through speed, fast-moving vs slow-moving SKUs, expiry/near-expiry rotation, or repeat orders?",
+      "evaluation_criteria": "Marked COVERED_AND_ANSWERED if SKU movement velocity or slow/fast-moving items were discussed with evidence. DISCUSSED_BUT_INCOMPLETE if briefly noted without specifics. MISSED if omitted."
+    },
+    {
+      "id": "objections",
+      "order": 9,
+      "name": "Objections",
+      "description": "Did the sales representative actively surface and handle retailer objections or barriers to stocking/ordering?",
+      "evaluation_criteria": "Marked COVERED_AND_ANSWERED if objections were surfaced and constructively addressed. DISCUSSED_BUT_INCOMPLETE if an objection arose but was left unresolved. MISSED if ignored or unprobed. Use NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE only if context clearly indicates no objections existed and insufficient evidence applies."
+    },
+    {
+      "id": "order_replenishment_opportunities",
+      "order": 10,
+      "name": "Order/replenishment opportunities",
+      "description": "Did the sales representative identify and attempt to close an order, restock quantity, or concrete replenishment commitment?",
+      "evaluation_criteria": "Marked COVERED_AND_ANSWERED if a clear replenishment/order opportunity was pursued with a concrete outcome or commitment. DISCUSSED_BUT_INCOMPLETE if ordering was hinted at without quantities or next step. MISSED if no order/replenishment attempt was made."
+    }
+  ]
+}
