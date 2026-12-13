@@ -49,17 +49,30 @@ def _is_transient_error(exc: APIError) -> bool:
     if code in (429, 500, 502, 503, 504):
         return True
     msg = str(exc).upper()
-    return any(tok in msg for tok in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED"))
+    return any(
+        tok in msg
+        for tok in (
+            "503",
+            "504",
+            "UNAVAILABLE",
+            "DEADLINE",
+            "TIMEOUT",
+            "429",
+            "RESOURCE_EXHAUSTED",
+        )
+    )
 
 
 def _build_model_config(base_config: dict[str, Any], model_name: str) -> dict[str, Any]:
     """Attach low-latency thinking_config and bounded HTTP timeout for the target Gemini model."""
     cfg = dict(base_config)
-    cfg["http_options"] = {"timeout": 35_000}
+    cfg["http_options"] = {"timeout": 25_000}
     lower = model_name.lower()
 
     if any(tok in lower for tok in ("gemini-3", "gemini-4")):
-        cfg["thinking_config"] = {"thinking_level": "low"}
+        cfg["thinking_config"] = {
+            "thinking_level": "minimal" if "flash" in lower else "low"
+        }
     elif "gemini-2.5" in lower:
         cfg["thinking_config"] = {"thinking_budget": 0 if "flash" in lower else 256}
     return cfg
@@ -187,10 +200,15 @@ class GeminiClientWrapper:
                 config=config,
             )
         except APIError as exc:
-            if _is_not_found_error(exc):
+            is_404 = _is_not_found_error(exc)
+            is_transient = _is_transient_error(exc)
+
+            if is_404 or is_transient:
+                reason_label = "404 Not Found" if is_404 else "transient capacity/timeout error"
                 logger.warning(
-                    "Gemini model '%s' returned 404 Not Found. Discovering active models for this API key...",
+                    "Gemini model '%s' failed with %s. Trying discovered active models...",
                     active_model,
+                    reason_label,
                 )
                 candidates = [
                     m for m in self._discover_active_models(client) if m != active_model
@@ -198,17 +216,19 @@ class GeminiClientWrapper:
                 last_exc: Exception = exc
                 for candidate in candidates[:3]:
                     try:
-                        logger.info("Retrying Gemini request with discovered model '%s'", candidate)
+                        logger.info("Failing over Gemini request to model '%s'", candidate)
                         response = self._call_with_transient_retry(
                             client=client,
                             model=candidate,
                             contents=contents,
                             config=config,
+                            max_retries=0,
                         )
                         used_model = candidate
-                        _resolved_model_cache[cache_key] = candidate
+                        if is_404 or active_model in _resolved_model_cache.values():
+                            _resolved_model_cache[cache_key] = candidate
                         logger.info(
-                            "Resolved active Gemini model '%s' (update GEMINI_MODEL in .env to skip fallback).",
+                            "Gemini failover succeeded using model '%s'.",
                             candidate,
                         )
                         break
@@ -217,25 +237,30 @@ class GeminiClientWrapper:
                         continue
 
                 if response is None:
+                    status_val = getattr(last_exc, "code", None) or getattr(last_exc, "status_code", None)
                     hint = (
-                        f" Available models detected: {', '.join(candidates[:5])}."
+                        f" Candidate models tried/available: {', '.join(candidates[:5])}."
                         if candidates
                         else ""
                     )
                     raise AIServiceError(
-                        f"Configured Gemini model '{active_model}' was not found (404).{hint}",
+                        (
+                            f"Configured Gemini model '{active_model}' was not found (404).{hint}"
+                            if is_404
+                            else f"Gemini API request failed on '{active_model}' and fallback models (status={status_val})."
+                        ),
                         status_code=502,
-                        error_code="GEMINI_MODEL_NOT_FOUND",
+                        error_code="GEMINI_MODEL_NOT_FOUND" if is_404 else "GEMINI_API_ERROR",
+                        details={"model": active_model, "status_code": status_val},
                     ) from last_exc
             else:
-                logger.warning(
-                    "Gemini API error: status=%s",
-                    getattr(exc, "code", None) or getattr(exc, "status_code", "unknown"),
-                )
+                status_val = getattr(exc, "code", None) or getattr(exc, "status_code", "unknown")
+                logger.warning("Gemini API error: status=%s", status_val)
                 raise AIServiceError(
                     "Gemini API request failed while processing the visit.",
                     status_code=502,
                     error_code="GEMINI_API_ERROR",
+                    details={"model": active_model, "status_code": status_val},
                 ) from exc
         except Exception as exc:
             logger.exception("Unexpected error communicating with Gemini API")

@@ -329,10 +329,54 @@ def test_gemini_config_applies_low_latency_thinking_settings() -> None:
 
     cfg_25 = _build_model_config({"temperature": 0.1}, "gemini-2.5-flash")
     assert cfg_25["thinking_config"] == {"thinking_budget": 0}
-    assert cfg_25["http_options"] == {"timeout": 35_000}
+    assert cfg_25["http_options"] == {"timeout": 25_000}
 
     cfg_36 = _build_model_config({"temperature": 0.1}, "gemini-3.6-flash")
-    assert cfg_36["thinking_config"] == {"thinking_level": "low"}
+    assert cfg_36["thinking_config"] == {"thinking_level": "minimal"}
+
+
+def test_gemini_fails_over_to_alternate_model_on_503(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from google.genai.errors import APIError
+
+    class Fake503Error(APIError):
+        def __init__(self) -> None:
+            Exception.__init__(self, "503 Service Unavailable")
+            self.code = 503
+
+    settings = Settings(gemini_api_key="fake-failover-key", gemini_model="gemini-3.6-flash")
+    mock_sdk_client = MagicMock()
+    expected_response = GeminiConversationAnalysisResponse(
+        speaker_attributions=[],
+        conversation_intelligence=ConversationIntelligenceData(),
+        checklist_assessments=[],
+    )
+
+    def _side_effect(*, model: str, contents, config):
+        if model == "gemini-3.6-flash":
+            raise Fake503Error()
+        assert model == "gemini-3.5-flash"
+        return SimpleNamespace(
+            parsed=expected_response,
+            text=expected_response.model_dump_json(),
+        )
+
+    mock_sdk_client.models.generate_content.side_effect = _side_effect
+    mock_sdk_client.models.list.return_value = [
+        SimpleNamespace(name="models/gemini-3.6-flash", supported_actions=["generateContent"]),
+        SimpleNamespace(name="models/gemini-3.5-flash", supported_actions=["generateContent"]),
+    ]
+    monkeypatch.setattr("app.services.gemini_client.genai.Client", lambda api_key: mock_sdk_client)
+    monkeypatch.setattr("app.services.gemini_client.time.sleep", lambda _: None)
+
+    wrapper = GeminiClientWrapper(settings=settings)
+    parsed, meta = wrapper.generate_structured_with_meta(
+        contents="test prompt",
+        response_schema=GeminiConversationAnalysisResponse,
+    )
+    assert isinstance(parsed, GeminiConversationAnalysisResponse)
+    assert meta["model_name"] == "gemini-3.5-flash"
 
 
 def test_speech_recognition_parallel_chunks_preserve_order(
