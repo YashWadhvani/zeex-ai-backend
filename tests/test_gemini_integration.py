@@ -701,6 +701,62 @@ def test_single_groq_call_handles_analysis_and_coaching(
     assert coaching.total_recommendations >= 1
 
 
+def test_groq_404_discovers_and_caches_active_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from groq import APIStatusError
+
+    ok_json = GeminiConversationAnalysisResponse(
+        speaker_attributions=[],
+        conversation_intelligence=ConversationIntelligenceData(),
+        checklist_assessments=[],
+    ).model_dump_json()
+
+    def _side_effect(*, model: str, **kwargs):
+        if model == "retired-groq-model":
+            req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+            resp = httpx.Response(404, request=req)
+            raise APIStatusError("model_not_found", response=resp, body=None)
+        assert model == "openai/gpt-oss-120b"
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=ok_json))],
+            usage=SimpleNamespace(prompt_tokens=100, completion_tokens=50, total_tokens=150),
+        )
+
+    mock_groq_client = MagicMock()
+    mock_groq_client.chat.completions.create.side_effect = _side_effect
+    mock_groq_client.models.list.return_value = SimpleNamespace(
+        data=[
+            SimpleNamespace(id="whisper-large-v3-turbo"),
+            SimpleNamespace(id="openai/gpt-oss-120b"),
+        ]
+    )
+    monkeypatch.setattr("app.services.gemini_client.Groq", lambda api_key: mock_groq_client)
+
+    wrapper = GeminiClientWrapper(
+        settings=Settings(
+            llm_provider="groq",
+            groq_api_key="gsk_404_cache_test",
+            groq_llm_model="retired-groq-model",
+        )
+    )
+    _, meta1 = wrapper.generate_structured_with_meta(
+        contents="first",
+        response_schema=GeminiConversationAnalysisResponse,
+    )
+    assert meta1["model_name"] == "groq:openai/gpt-oss-120b"
+    assert mock_groq_client.models.list.call_count == 1
+
+    # Second call uses cached active model directly with 0 extra models.list() or 404 calls
+    _, meta2 = wrapper.generate_structured_with_meta(
+        contents="second",
+        response_schema=GeminiConversationAnalysisResponse,
+    )
+    assert meta2["model_name"] == "groq:openai/gpt-oss-120b"
+    assert mock_groq_client.models.list.call_count == 1
+
+
 def test_speech_recognition_parallel_chunks_preserve_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

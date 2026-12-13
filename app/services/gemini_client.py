@@ -37,6 +37,7 @@ EXCLUDED_MODEL_TOKENS = (
 
 # Cache resolved fallback models per (configured_model, api_key_digest)
 _resolved_model_cache: Dict[Tuple[str, str], str] = {}
+_resolved_groq_model_cache: Dict[Tuple[str, str], str] = {}
 
 
 def _is_not_found_error(exc: APIError) -> bool:
@@ -495,17 +496,26 @@ class GeminiClientWrapper:
 
     @staticmethod
     def _discover_groq_models(groq_client: Groq, primary_model: str) -> List[str]:
-        """Return ordered Groq chat models, including discovered active models when available."""
-        excluded_tokens = ("whisper", "guard", "tts", "orpheus", "safeguard", "vision")
-        defaults = [primary_model]
-        for fallback in (
+        """Return ordered active Groq chat models via models.list()."""
+        excluded_tokens = (
+            "whisper",
+            "guard",
+            "tts",
+            "orpheus",
+            "safeguard",
+            "vision",
+            "playai",
+            "prompt-guard",
+        )
+        preferred_order = (
             "llama-3.3-70b-versatile",
             "openai/gpt-oss-120b",
+            "meta-llama/llama-4-scout-17b-16e-instruct",
+            "meta-llama/llama-4-maverick-17b-128e-instruct",
             "qwen/qwen3-32b",
+            "openai/gpt-oss-20b",
             "llama-3.1-8b-instant",
-        ):
-            if fallback not in defaults:
-                defaults.append(fallback)
+        )
 
         try:
             listed = groq_client.models.list()
@@ -517,15 +527,48 @@ class GeminiClientWrapper:
                     continue
                 active_ids.append(mid)
             if active_ids:
-                # Keep preferred models that actually exist in active_ids, then append remaining active chat models
-                ordered = [m for m in defaults if m in active_ids]
+                ordered = [m for m in preferred_order if m in active_ids and m != primary_model]
                 for mid in active_ids:
-                    if mid not in ordered:
+                    if mid != primary_model and mid not in ordered:
                         ordered.append(mid)
-                return ordered[:5]
+                return ordered[:4]
         except Exception:
             pass
-        return defaults
+        return []
+
+    def _groq_cache_key(self) -> Tuple[str, str]:
+        digest = hashlib.sha256(self.settings.groq_api_key.encode("utf-8")).hexdigest()[:12]
+        return (self.settings.groq_llm_model, digest)
+
+    def _call_groq_chat(
+        self,
+        *,
+        groq_client: Groq,
+        model_name: str,
+        messages: List[Dict[str, str]],
+        temperature: float,
+    ) -> Any:
+        try:
+            return groq_client.chat.completions.create(
+                model=model_name,
+                messages=messages,
+                response_format={"type": "json_object"},
+                temperature=temperature,
+                max_tokens=4096,
+                timeout=30.0,
+            )
+        except APIStatusError as exc:
+            status_code = getattr(exc, "status_code", None)
+            err_msg = str(exc)[:300]
+            if status_code == 400 and "json" in err_msg.lower():
+                return groq_client.chat.completions.create(
+                    model=model_name,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=4096,
+                    timeout=30.0,
+                )
+            raise
 
     def _generate_with_groq(
         self,
@@ -567,75 +610,77 @@ class GeminiClientWrapper:
         ]
 
         groq_client = Groq(api_key=self.settings.groq_api_key)
-        candidate_models = [self.settings.groq_llm_model]
-        if self.settings.groq_llm_model != "llama-3.1-8b-instant":
-            candidate_models.append("llama-3.1-8b-instant")
+        groq_cache_key = self._groq_cache_key()
+        active_model = _resolved_groq_model_cache.get(
+            groq_cache_key,
+            self.settings.groq_llm_model,
+        )
 
         response = None
-        used_model = candidate_models[0]
+        used_model = active_model
+        attempted_models = [active_model]
         last_exc: Optional[Exception] = None
 
-        for model_name in candidate_models:
-            try:
-                response = groq_client.chat.completions.create(
-                    model=model_name,
-                    messages=messages,
-                    response_format={"type": "json_object"},
-                    temperature=temperature,
-                    max_tokens=4096,
-                    timeout=30.0,
-                )
-                used_model = model_name
-                break
-            except AuthenticationError as exc:
-                raise AIServiceError(
-                    "Groq API authentication failed. Please verify GROQ_API_KEY.",
-                    status_code=502,
-                    error_code="GROQ_AUTH_ERROR",
-                ) from exc
-            except APIStatusError as exc:
-                status_code = getattr(exc, "status_code", None)
-                err_msg = str(exc)[:300]
-                logger.warning(
-                    "Groq LLM model '%s' failed (status=%s): %s",
-                    model_name,
-                    status_code,
-                    err_msg,
-                )
-                # If Groq rejected response_format=json_object (400 json_validate_failed), retry once without it
-                if status_code == 400 and "json" in err_msg.lower():
+        try:
+            response = self._call_groq_chat(
+                groq_client=groq_client,
+                model_name=active_model,
+                messages=messages,
+                temperature=temperature,
+            )
+        except AuthenticationError as exc:
+            raise AIServiceError(
+                "Groq API authentication failed. Please verify GROQ_API_KEY.",
+                status_code=502,
+                error_code="GROQ_AUTH_ERROR",
+            ) from exc
+        except APIStatusError as exc:
+            status_code = getattr(exc, "status_code", None)
+            logger.warning(
+                "Groq LLM model '%s' failed (status=%s): %s",
+                active_model,
+                status_code,
+                str(exc)[:300],
+            )
+            last_exc = exc
+            if status_code == 404:
+                discovered = self._discover_groq_models(groq_client, active_model)
+                logger.info("Discovered active Groq models after 404: %s", discovered)
+                for candidate in discovered[:2]:
+                    attempted_models.append(candidate)
                     try:
-                        response = groq_client.chat.completions.create(
-                            model=model_name,
+                        response = self._call_groq_chat(
+                            groq_client=groq_client,
+                            model_name=candidate,
                             messages=messages,
                             temperature=temperature,
-                            max_tokens=4096,
-                            timeout=30.0,
                         )
-                        used_model = model_name
+                        used_model = candidate
+                        _resolved_groq_model_cache[groq_cache_key] = candidate
+                        logger.info(
+                            "Resolved active Groq model '%s' (update GROQ_LLM_MODEL in env to skip 404).",
+                            candidate,
+                        )
                         break
-                    except Exception as retry_exc:
+                    except (APIStatusError, RateLimitError, APIConnectionError) as retry_exc:
                         last_exc = retry_exc
                         continue
-                last_exc = exc
-                continue
-            except (RateLimitError, APIConnectionError) as exc:
-                logger.warning(
-                    "Groq LLM model '%s' failed (%s): %s",
-                    model_name,
-                    getattr(exc, "status_code", type(exc).__name__),
-                    str(exc)[:300],
-                )
-                last_exc = exc
-                continue
-            except Exception as exc:
-                logger.exception("Unexpected error communicating with Groq LLM")
-                raise AIServiceError(
-                    "Unexpected error communicating with Groq AI service.",
-                    status_code=502,
-                    error_code="GROQ_API_ERROR",
-                    details={"error_type": type(exc).__name__},
-                ) from exc
+        except (RateLimitError, APIConnectionError) as exc:
+            logger.warning(
+                "Groq LLM model '%s' failed (%s): %s",
+                active_model,
+                getattr(exc, "status_code", type(exc).__name__),
+                str(exc)[:300],
+            )
+            last_exc = exc
+        except Exception as exc:
+            logger.exception("Unexpected error communicating with Groq LLM")
+            raise AIServiceError(
+                "Unexpected error communicating with Groq AI service.",
+                status_code=502,
+                error_code="GROQ_API_ERROR",
+                details={"error_type": type(exc).__name__},
+            ) from exc
 
         if response is None:
             status_val = getattr(last_exc, "status_code", None)
@@ -645,7 +690,7 @@ class GeminiClientWrapper:
                 status_code=502,
                 error_code="GROQ_API_ERROR",
                 details={
-                    "models_tried": candidate_models,
+                    "models_tried": attempted_models,
                     "status_code": status_val,
                     "reason": reason_val,
                 },
