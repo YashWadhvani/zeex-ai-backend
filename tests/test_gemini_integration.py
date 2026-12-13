@@ -518,6 +518,87 @@ def test_compact_json_schema_and_markdown_extraction() -> None:
     assert _extract_json_payload(fenced) == '{"speaker_attributions": []}'
 
 
+def test_groq_normalizes_nested_checklist_and_retries_missing_field(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    # 1. Nested checklist_assessments inside conversation_intelligence is lifted automatically
+    nested_payload = json.dumps(
+        {
+            "speaker_attributions": [],
+            "conversation_intelligence": {
+                "questions_asked": None,
+                "checklist_assessments": [
+                    {
+                        "activity_id": "stock_availability",
+                        "status": "MISSED",
+                        "evidence": None,
+                        "rationale": "Not discussed.",
+                    }
+                ],
+            },
+        }
+    )
+    validated = GeminiClientWrapper._validate_groq_json(
+        nested_payload,
+        GeminiConversationAnalysisResponse,
+    )
+    assert len(validated.checklist_assessments) == 1
+    assert validated.conversation_intelligence.questions_asked == []
+
+    # 2. Missing top-level checklist_assessments triggers 1 corrective retry and succeeds
+    incomplete_json = json.dumps(
+        {
+            "speaker_attributions": [],
+            "conversation_intelligence": {"questions_asked": []},
+        }
+    )
+    complete_json = GeminiConversationAnalysisResponse(
+        speaker_attributions=[],
+        conversation_intelligence=ConversationIntelligenceData(),
+        checklist_assessments=[
+            GeminiChecklistAssessment(
+                activity_id="business_performance",
+                status=ChecklistStatus.MISSED,
+                evidence=None,
+                rationale="Not discussed.",
+            )
+        ],
+    ).model_dump_json()
+
+    mock_groq_client = MagicMock()
+    mock_groq_client.models.list.return_value = SimpleNamespace(
+        data=[SimpleNamespace(id="llama-3.3-70b-versatile")]
+    )
+    mock_groq_client.chat.completions.create.side_effect = [
+        SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=incomplete_json))],
+            usage=SimpleNamespace(prompt_tokens=100, completion_tokens=50, total_tokens=150),
+        ),
+        SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=complete_json))],
+            usage=SimpleNamespace(prompt_tokens=120, completion_tokens=60, total_tokens=180),
+        ),
+    ]
+    monkeypatch.setattr("app.services.gemini_client.Groq", lambda api_key: mock_groq_client)
+
+    wrapper = GeminiClientWrapper(
+        settings=Settings(
+            llm_provider="groq",
+            groq_api_key="gsk_test",
+            groq_llm_model="llama-3.3-70b-versatile",
+        )
+    )
+    parsed, meta = wrapper.generate_structured_with_meta(
+        contents="test",
+        response_schema=GeminiConversationAnalysisResponse,
+    )
+    assert len(parsed.checklist_assessments) == 1
+    assert meta["total_tokens"] == 330
+    assert mock_groq_client.chat.completions.create.call_count == 2
+
+
 def test_speech_recognition_parallel_chunks_preserve_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

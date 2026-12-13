@@ -1,5 +1,6 @@
 """Shared Google GenAI SDK client and structured output helper with 404 model discovery."""
 
+
 import hashlib
 import json
 import logging
@@ -547,13 +548,17 @@ class GeminiClientWrapper:
             user_text = "\n".join(str(part) for part in contents)
 
         compact_schema = _compact_json_schema(response_schema.model_json_schema())
+        top_keys = list(response_schema.model_fields.keys())
         schema_json = json.dumps(compact_schema, separators=(",", ":"))
         sys_parts = []
         if system_instruction:
             sys_parts.append(system_instruction)
         sys_parts.append(
-            "You MUST respond with ONLY a single valid JSON object conforming strictly to this JSON Schema "
-            "(include every required field; use [] for empty lists and null for unavailable values):\n"
+            f"You MUST respond with ONLY a single valid JSON object containing ALL of these exact top-level keys: "
+            f"{json.dumps(top_keys)}.\n"
+            "Do NOT nest top-level keys inside another object (for example, if 'checklist_assessments' is required, "
+            "it MUST be at the top level alongside 'conversation_intelligence', never omitted or nested inside it).\n"
+            "Use [] for empty lists and null for unavailable scalar values. Conform strictly to this JSON Schema:\n"
             + schema_json
         )
         messages = [
@@ -578,6 +583,7 @@ class GeminiClientWrapper:
                     messages=messages,
                     response_format={"type": "json_object"},
                     temperature=temperature,
+                    max_tokens=4096,
                     timeout=30.0,
                 )
                 used_model = model_name
@@ -604,6 +610,7 @@ class GeminiClientWrapper:
                             model=model_name,
                             messages=messages,
                             temperature=temperature,
+                            max_tokens=4096,
                             timeout=30.0,
                         )
                         used_model = model_name
@@ -676,14 +683,78 @@ class GeminiClientWrapper:
         }
 
         try:
-            return response_schema.model_validate_json(cleaned_json), usage_meta
-        except ValidationError as exc:
-            logger.warning("Groq JSON output failed schema validation: %s", exc)
-            raise AIServiceError(
-                "Groq AI response did not match the expected structured format.",
-                status_code=502,
-                error_code="AI_SCHEMA_VALIDATION_ERROR",
-            ) from exc
+            return self._validate_groq_json(cleaned_json, response_schema), usage_meta
+        except (ValidationError, json.JSONDecodeError) as exc:
+            logger.warning(
+                "Groq JSON output failed schema validation (%s); attempting 1 corrective retry...",
+                str(exc)[:180],
+            )
+            correction_messages = [
+                *messages,
+                {"role": "assistant", "content": cleaned_json},
+                {
+                    "role": "user",
+                    "content": (
+                        f"Your previous JSON failed Pydantic validation with:\n{exc}\n\n"
+                        f"Return ONLY the complete corrected JSON object with ALL required top-level keys "
+                        f"{json.dumps(top_keys)}."
+                    ),
+                },
+            ]
+            try:
+                retry_resp = groq_client.chat.completions.create(
+                    model=used_model,
+                    messages=correction_messages,
+                    response_format={"type": "json_object"},
+                    temperature=temperature,
+                    max_tokens=4096,
+                    timeout=30.0,
+                )
+                retry_choices = getattr(retry_resp, "choices", None) or []
+                retry_raw = ""
+                if retry_choices:
+                    retry_msg = getattr(retry_choices[0], "message", None)
+                    retry_raw = (getattr(retry_msg, "content", "") or "").strip()
+                retry_clean = _extract_json_payload(retry_raw)
+                retry_usage = getattr(retry_resp, "usage", None)
+                if retry_usage is not None:
+                    usage_meta["prompt_tokens"] += int(getattr(retry_usage, "prompt_tokens", 0) or 0)
+                    usage_meta["output_tokens"] += int(getattr(retry_usage, "completion_tokens", 0) or 0)
+                    usage_meta["total_tokens"] += int(getattr(retry_usage, "total_tokens", 0) or 0)
+                    usage_meta["has_usage_metadata"] = True
+                return self._validate_groq_json(retry_clean, response_schema), usage_meta
+            except Exception as retry_exc:
+                logger.warning("Groq JSON corrective retry failed: %s", retry_exc)
+                raise AIServiceError(
+                    "Groq AI response did not match the expected structured format.",
+                    status_code=502,
+                    error_code="AI_SCHEMA_VALIDATION_ERROR",
+                ) from exc
+
+    @staticmethod
+    def _validate_groq_json(raw_json: str, response_schema: Type[SchemaT]) -> SchemaT:
+        """Normalize common LLM JSON nesting/null quirks before strict Pydantic validation."""
+        data = json.loads(raw_json)
+        if isinstance(data, dict):
+            # Lift misplaced checklist_assessments if nested under conversation_intelligence
+            ci = data.get("conversation_intelligence")
+            if (
+                "checklist_assessments" in response_schema.model_fields
+                and "checklist_assessments" not in data
+                and isinstance(ci, dict)
+            ):
+                if "checklist_assessments" in ci:
+                    data["checklist_assessments"] = ci.pop("checklist_assessments")
+                elif "checklist" in ci:
+                    data["checklist_assessments"] = ci.pop("checklist")
+
+            # Coerce null lists inside conversation_intelligence to []
+            if isinstance(ci, dict):
+                for k, v in list(ci.items()):
+                    if v is None:
+                        ci[k] = []
+
+        return response_schema.model_validate(data)
 
     @staticmethod
     def _call_with_transient_retry(
