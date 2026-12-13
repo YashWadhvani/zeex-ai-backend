@@ -798,12 +798,23 @@ class GeminiClientWrapper:
                     "Groq AI response did not match the expected structured format.",
                     status_code=502,
                     error_code="AI_SCHEMA_VALIDATION_ERROR",
+                    details={
+                        "model_name": used_model,
+                        "validation_error": str(retry_exc)[:300],
+                    },
                 ) from exc
 
     @staticmethod
     def _validate_groq_json(raw_json: str, response_schema: Type[SchemaT]) -> SchemaT:
-        """Normalize common LLM JSON nesting/key/status quirks before strict Pydantic validation."""
+        """Normalize common LLM JSON nesting/key/enum quirks before strict Pydantic validation."""
         data = json.loads(raw_json)
+        if isinstance(data, dict) and len(data) == 1:
+            sole_val = next(iter(data.values()))
+            if isinstance(sole_val, dict) and any(
+                k in sole_val for k in ("conversation_intelligence", "checklist_assessments", "checklist")
+            ):
+                data = sole_val
+
         if isinstance(data, dict):
             ci = data.get("conversation_intelligence")
 
@@ -855,16 +866,33 @@ class GeminiClientWrapper:
                     status_aliases = {
                         "COVERED": "COVERED_AND_ANSWERED",
                         "COVERED_AND_ANSWERED": "COVERED_AND_ANSWERED",
+                        "ADDRESSED": "COVERED_AND_ANSWERED",
+                        "COMPLETED": "COVERED_AND_ANSWERED",
+                        "COMPLETE": "COVERED_AND_ANSWERED",
+                        "YES": "COVERED_AND_ANSWERED",
                         "DISCUSSED": "DISCUSSED_BUT_INCOMPLETE",
                         "INCOMPLETE": "DISCUSSED_BUT_INCOMPLETE",
                         "PARTIAL": "DISCUSSED_BUT_INCOMPLETE",
+                        "PARTIALLY_COVERED": "DISCUSSED_BUT_INCOMPLETE",
                         "DISCUSSED_BUT_INCOMPLETE": "DISCUSSED_BUT_INCOMPLETE",
                         "MISSED": "MISSED",
+                        "OMITTED": "MISSED",
+                        "NO": "MISSED",
                         "NOT_APPLICABLE": "NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE",
                         "NA": "NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE",
                         "N/A": "NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE",
                         "INSUFFICIENT_EVIDENCE": "NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE",
+                        "INSUFFICIENT": "NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE",
+                        "UNCLEAR": "NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE",
+                        "INAUDIBLE": "NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE",
                         "NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE": "NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE",
+                    }
+                    valid_substatuses = {
+                        "COVERED_AND_ANSWERED",
+                        "DISCUSSED_BUT_INCOMPLETE",
+                        "MISSED",
+                        "NOT_APPLICABLE",
+                        "INSUFFICIENT_EVIDENCE",
                     }
                     normalized_ca = []
                     for idx_item, item in enumerate(raw_ca):
@@ -878,51 +906,286 @@ class GeminiClientWrapper:
                                     break
                             else:
                                 obj["activity_id"] = str(idx_item + 1)
-                        raw_status = str(obj.get("status", "") or "").strip().upper().replace(" ", "_")
-                        if raw_status in status_aliases:
+
+                        raw_status = (
+                            str(obj.get("status", "") or "")
+                            .strip()
+                            .upper()
+                            .replace("-", "_")
+                            .replace(" ", "_")
+                        )
+                        mapped_status = status_aliases.get(raw_status)
+                        if mapped_status:
                             if raw_status in ("NOT_APPLICABLE", "NA", "N/A") and not obj.get("internal_substatus"):
                                 obj["internal_substatus"] = "NOT_APPLICABLE"
-                            elif raw_status == "INSUFFICIENT_EVIDENCE" and not obj.get("internal_substatus"):
+                            elif raw_status in ("INSUFFICIENT_EVIDENCE", "INSUFFICIENT", "UNCLEAR", "INAUDIBLE") and not obj.get("internal_substatus"):
                                 obj["internal_substatus"] = "INSUFFICIENT_EVIDENCE"
-                            obj["status"] = status_aliases[raw_status]
+                            obj["status"] = mapped_status
+                        else:
+                            obj["status"] = "MISSED"
+
+                        raw_sub = obj.get("internal_substatus")
+                        if raw_sub is not None:
+                            norm_sub = (
+                                str(raw_sub)
+                                .strip()
+                                .upper()
+                                .replace("-", "_")
+                                .replace(" ", "_")
+                            )
+                            if norm_sub in valid_substatuses:
+                                obj["internal_substatus"] = norm_sub
+                            elif norm_sub in ("NA", "N/A"):
+                                obj["internal_substatus"] = "NOT_APPLICABLE"
+                            elif norm_sub in status_aliases and status_aliases[norm_sub] in valid_substatuses:
+                                obj["internal_substatus"] = status_aliases[norm_sub]
+                            else:
+                                obj["internal_substatus"] = None
+
+                        ev = obj.get("evidence")
+                        if isinstance(ev, list):
+                            obj["evidence"] = " / ".join(str(e) for e in ev if e) or None
+                        elif ev is not None and not isinstance(ev, str):
+                            obj["evidence"] = str(ev)
+
                         if not obj.get("rationale"):
                             obj["rationale"] = "Evaluated from transcript evidence."
                         normalized_ca.append(obj)
                     data["checklist_assessments"] = normalized_ca
 
-            # Normalize speaker_attributions aliases
-            raw_sa = data.get("speaker_attributions")
-            if isinstance(raw_sa, list):
-                normalized_sa = []
-                for sa in raw_sa:
-                    if not isinstance(sa, dict):
-                        continue
-                    sa_obj = dict(sa)
-                    if "segment_index" not in sa_obj and "index" in sa_obj:
-                        sa_obj["segment_index"] = sa_obj.pop("index")
-                    if "speaker" not in sa_obj and "role" in sa_obj:
-                        sa_obj["speaker"] = sa_obj.pop("role")
-                    normalized_sa.append(sa_obj)
-                data["speaker_attributions"] = normalized_sa
+            # Normalize speaker_attributions aliases and role enums
+            if "speaker_attributions" in response_schema.model_fields:
+                raw_sa = data.get("speaker_attributions")
+                if raw_sa is None:
+                    data["speaker_attributions"] = []
+                else:
+                    if isinstance(raw_sa, dict):
+                        raw_sa = [
+                            {"segment_index": k, **(v if isinstance(v, dict) else {"speaker": v})}
+                            for k, v in raw_sa.items()
+                        ]
+                    if isinstance(raw_sa, list):
+                        normalized_sa = []
+                        for sa in raw_sa:
+                            if not isinstance(sa, dict):
+                                continue
+                            sa_obj = dict(sa)
+                            if "segment_index" not in sa_obj:
+                                for alias in ("index", "segment_id", "idx"):
+                                    if alias in sa_obj:
+                                        sa_obj["segment_index"] = sa_obj.pop(alias)
+                                        break
+                            raw_idx = sa_obj.get("segment_index")
+                            if isinstance(raw_idx, float):
+                                sa_obj["segment_index"] = int(raw_idx)
+                            elif isinstance(raw_idx, str):
+                                digits = re.search(r"\d+", raw_idx)
+                                if digits:
+                                    sa_obj["segment_index"] = int(digits.group(0))
+                            if not isinstance(sa_obj.get("segment_index"), int) or sa_obj["segment_index"] < 0:
+                                continue
 
-            # Lift 'coaching' alias to 'draft_coaching' when present
-            if (
-                "draft_coaching" in response_schema.model_fields
-                and "draft_coaching" not in data
-                and isinstance(data.get("coaching"), dict)
-            ):
-                data["draft_coaching"] = data.pop("coaching")
+                            if "speaker" not in sa_obj and "role" in sa_obj:
+                                sa_obj["speaker"] = sa_obj.pop("role")
+                            sp_low = str(sa_obj.get("speaker", "") or "").strip().lower()
+                            if any(tok in sp_low for tok in ("rep", "sales", "agent")):
+                                sa_obj["speaker"] = "representative"
+                            elif any(tok in sp_low for tok in ("retail", "pharm", "store", "owner", "chemist", "shop", "buyer")):
+                                sa_obj["speaker"] = "retailer"
+                            else:
+                                sa_obj["speaker"] = "unknown"
 
-            # Ensure required conversation_intelligence dict exists
-            if "conversation_intelligence" in response_schema.model_fields and not isinstance(ci, dict):
-                data["conversation_intelligence"] = {}
-                ci = data["conversation_intelligence"]
+                            if "speaker_confidence_note" not in sa_obj and "note" in sa_obj:
+                                sa_obj["speaker_confidence_note"] = sa_obj.pop("note")
+                            normalized_sa.append(sa_obj)
+                        data["speaker_attributions"] = normalized_sa
+                    else:
+                        data["speaker_attributions"] = []
 
-            # Coerce null lists inside conversation_intelligence to []
-            if isinstance(ci, dict):
+            # Ensure required conversation_intelligence dict and normalize inner items
+            if "conversation_intelligence" in response_schema.model_fields:
+                if not isinstance(ci, dict):
+                    data["conversation_intelligence"] = {}
+                    ci = data["conversation_intelligence"]
+
+                def _norm_info_type(raw_val: Any, default: str = "inferred") -> str:
+                    s = str(raw_val or "").strip().lower()
+                    if "explicit" in s or s == "stated":
+                        return "explicitly_stated"
+                    if "infer" in s or "uncertain" in s:
+                        return "inferred"
+                    return default
+
                 for k, v in list(ci.items()):
                     if v is None:
                         ci[k] = []
+                        continue
+                    items_list = [v] if isinstance(v, (dict, str)) else (list(v) if isinstance(v, list) else [])
+                    if k == "questions_asked":
+                        norm_qa = []
+                        for q_item in items_list:
+                            if isinstance(q_item, str) and q_item.strip():
+                                norm_qa.append({"question": q_item.strip(), "information_type": "explicitly_stated"})
+                            elif isinstance(q_item, dict):
+                                q_obj = dict(q_item)
+                                if not q_obj.get("question"):
+                                    for q_alias in ("text", "query", "q", "summary"):
+                                        if q_obj.get(q_alias):
+                                            q_obj["question"] = str(q_obj[q_alias])
+                                            break
+                                if not q_obj.get("question"):
+                                    continue
+                                if "retailer_response" not in q_obj:
+                                    for r_alias in ("response", "answer", "reply", "a"):
+                                        if r_alias in q_obj:
+                                            q_obj["retailer_response"] = q_obj.pop(r_alias)
+                                            break
+                                if q_obj.get("retailer_response") is not None and not isinstance(q_obj["retailer_response"], str):
+                                    q_obj["retailer_response"] = str(q_obj["retailer_response"])
+                                if q_obj.get("timestamp") is not None and not isinstance(q_obj["timestamp"], str):
+                                    q_obj["timestamp"] = str(q_obj["timestamp"])
+                                q_obj["information_type"] = _norm_info_type(
+                                    q_obj.get("information_type"), default="explicitly_stated"
+                                )
+                                norm_qa.append(q_obj)
+                        ci[k] = norm_qa
+                    else:
+                        norm_insights = []
+                        for ins in items_list:
+                            if isinstance(ins, str) and ins.strip():
+                                norm_insights.append({"summary": ins.strip(), "information_type": "inferred"})
+                            elif isinstance(ins, dict):
+                                i_obj = dict(ins)
+                                if not i_obj.get("summary"):
+                                    for s_alias in ("text", "description", "detail", "finding", "statement", "note"):
+                                        if i_obj.get(s_alias):
+                                            i_obj["summary"] = str(i_obj[s_alias])
+                                            break
+                                if not i_obj.get("summary"):
+                                    continue
+                                ev_val = i_obj.get("evidence")
+                                if ev_val is None and i_obj.get("quote"):
+                                    ev_val = i_obj.get("quote")
+                                if isinstance(ev_val, list):
+                                    i_obj["evidence"] = " / ".join(str(x) for x in ev_val if x) or None
+                                elif ev_val is not None and not isinstance(ev_val, str):
+                                    i_obj["evidence"] = str(ev_val)
+                                i_obj["information_type"] = _norm_info_type(
+                                    i_obj.get("information_type"),
+                                    default="explicitly_stated" if i_obj.get("evidence") else "inferred",
+                                )
+                                if i_obj.get("confidence_note") is not None and not isinstance(i_obj["confidence_note"], str):
+                                    i_obj["confidence_note"] = str(i_obj["confidence_note"])
+                                norm_insights.append(i_obj)
+                        ci[k] = norm_insights
+
+            # Lift 'coaching' alias to 'draft_coaching' when present and normalize coaching fields
+            if "draft_coaching" in response_schema.model_fields:
+                if "draft_coaching" not in data:
+                    for c_alias in ("coaching", "coaching_recommendations"):
+                        if data.get(c_alias) is not None:
+                            data["draft_coaching"] = data.pop(c_alias)
+                            break
+
+                dc = data.get("draft_coaching")
+                if isinstance(dc, str) and dc.strip():
+                    data["draft_coaching"] = {
+                        "coaching_summary": dc.strip(),
+                        "strengths": [],
+                        "recommendations": [],
+                    }
+                elif isinstance(dc, dict):
+                    dc_obj = dict(dc)
+                    if not dc_obj.get("coaching_summary"):
+                        for cs_alias in ("summary", "executive_summary", "overview"):
+                            if dc_obj.get(cs_alias):
+                                dc_obj["coaching_summary"] = str(dc_obj[cs_alias])
+                                break
+                        else:
+                            dc_obj["coaching_summary"] = "Coaching summary generated from visit transcript."
+
+                    raw_strengths = dc_obj.get("strengths") or []
+                    norm_strengths = []
+                    if isinstance(raw_strengths, list):
+                        for st in raw_strengths:
+                            if isinstance(st, str) and st.strip():
+                                norm_strengths.append(
+                                    {
+                                        "behavior": st.strip(),
+                                        "evidence": "Observed in visit transcript.",
+                                        "impact": "Supported visit execution.",
+                                    }
+                                )
+                            elif isinstance(st, dict):
+                                st_obj = dict(st)
+                                if not st_obj.get("behavior"):
+                                    for b_alias in ("title", "summary", "text", "description"):
+                                        if st_obj.get(b_alias):
+                                            st_obj["behavior"] = str(st_obj[b_alias])
+                                            break
+                                if not st_obj.get("behavior"):
+                                    continue
+                                if not st_obj.get("evidence"):
+                                    st_obj["evidence"] = "Observed in visit transcript."
+                                if not st_obj.get("impact"):
+                                    st_obj["impact"] = str(
+                                        st_obj.get("reason")
+                                        or st_obj.get("benefit")
+                                        or "Supported effective visit execution."
+                                    )
+                                norm_strengths.append(st_obj)
+                    dc_obj["strengths"] = norm_strengths
+
+                    raw_recs = dc_obj.get("recommendations") or []
+                    norm_recs = []
+                    if isinstance(raw_recs, list):
+                        for rec in raw_recs:
+                            if not isinstance(rec, dict):
+                                continue
+                            r_obj = dict(rec)
+                            prio = str(r_obj.get("priority", "MEDIUM") or "MEDIUM").strip().upper()
+                            if prio in ("CRITICAL", "URGENT", "HIGH"):
+                                r_obj["priority"] = "HIGH"
+                            elif prio == "LOW":
+                                r_obj["priority"] = "LOW"
+                            else:
+                                r_obj["priority"] = "MEDIUM"
+
+                            if not r_obj.get("identified_gap"):
+                                for g_alias in ("gap", "issue", "title", "summary"):
+                                    if r_obj.get(g_alias):
+                                        r_obj["identified_gap"] = str(r_obj[g_alias])
+                                        break
+                                else:
+                                    r_obj["identified_gap"] = "Activity gap identified in transcript."
+                            if not r_obj.get("recommended_action"):
+                                for a_alias in ("action", "recommendation", "advice"):
+                                    if r_obj.get(a_alias):
+                                        r_obj["recommended_action"] = str(r_obj[a_alias])
+                                        break
+                                else:
+                                    r_obj["recommended_action"] = "Follow up on this checklist area on the next store visit."
+                            if not r_obj.get("reason"):
+                                r_obj["reason"] = str(
+                                    r_obj.get("rationale")
+                                    or r_obj.get("why")
+                                    or "Improves store discovery and relationship quality."
+                                )
+                            if not r_obj.get("suggested_question"):
+                                for q_alias in ("question", "next_visit_question"):
+                                    if r_obj.get(q_alias):
+                                        r_obj["suggested_question"] = str(r_obj[q_alias])
+                                        break
+                                else:
+                                    r_obj["suggested_question"] = "How are your key products and customer needs trending this week?"
+                            rec_ev = r_obj.get("evidence")
+                            if isinstance(rec_ev, list):
+                                r_obj["evidence"] = " / ".join(str(x) for x in rec_ev if x) or None
+                            elif rec_ev is not None and not isinstance(rec_ev, str):
+                                r_obj["evidence"] = str(rec_ev)
+                            norm_recs.append(r_obj)
+                    dc_obj["recommendations"] = norm_recs
+                    data["draft_coaching"] = dc_obj
 
         return response_schema.model_validate(data)
 

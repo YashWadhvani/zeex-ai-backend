@@ -588,4 +588,52 @@ def test_gemini_provider_falls_back_to_groq_on_error(
     assert result.checklist_assessments[0].activity_id == "stock_availability"
 
 
+def test_groq_combined_response_normalization_prevents_schema_error() -> None:
+    """Groq CombinedVisitAnalysisResponse validator normalizes casing, strings, and nested wrappers."""
+    import json
+    from app.models.schemas import CombinedVisitAnalysisResponse, InformationType
+
+    quirky_payload = json.dumps(
+        {
+            "response": {
+                "speaker_attributions": {"0": "Sales Rep", "1": "Pharmacist"},
+                "conversation_intelligence": {
+                    "questions_asked": [{"q": "How many left?", "answer": "18 strips", "information_type": "explicit"}],
+                    "stock_availability": ["18 strips Parasip 650 left"],
+                    "product_requirements": {"summary": "10 more 50ml needed", "quote": "[00:48] send me 10", "information_type": "EXPLICIT"},
+                },
+                "checklist_assessments": {
+                    "stock_availability": {"status": "COVERED", "internal_substatus": "partial", "evidence": ["[00:22] 18 strips"]},
+                    "objections": "NA",
+                },
+                "coaching": {
+                    "summary": "Good stock check, probe competitors.",
+                    "strengths": [{"title": "Checked SKUs", "evidence": None}],
+                    "recommendations": [
+                        {
+                            "priority": "high",
+                            "activity_id": "competitor_activity",
+                            "gap": "No competitor check",
+                            "action": "Ask about rival sprays",
+                            "suggested_question": None,
+                        }
+                    ],
+                },
+            }
+        }
+    )
+    parsed = GeminiClientWrapper._validate_groq_json(quirky_payload, CombinedVisitAnalysisResponse)
+    assert parsed.speaker_attributions[0].speaker == SpeakerRole.REPRESENTATIVE
+    assert parsed.speaker_attributions[1].speaker == SpeakerRole.RETAILER
+    assert parsed.conversation_intelligence.stock_availability[0].information_type == InformationType.INFERRED
+    assert parsed.conversation_intelligence.product_requirements[0].information_type == InformationType.EXPLICITLY_STATED
+    assert parsed.checklist_assessments[0].status == ChecklistStatus.COVERED_AND_ANSWERED
+    assert parsed.checklist_assessments[0].internal_substatus == InternalChecklistSubstatus.DISCUSSED_BUT_INCOMPLETE
+    assert parsed.checklist_assessments[1].status == ChecklistStatus.NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE
+    assert parsed.draft_coaching is not None
+    assert parsed.draft_coaching.recommendations[0].priority == CoachingPriority.HIGH
+    assert parsed.draft_coaching.strengths[0].behavior == "Checked SKUs"
+
+
+
 
