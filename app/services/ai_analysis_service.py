@@ -793,6 +793,48 @@ class AIAnalysisService:
                         )
                     )
                     continue
+
+            # Synchronize remaining checklist items with extracted conversation_intelligence if marked MISSED
+            intel_map = {
+                "business_performance": intelligence.business_performance,
+                "competitor_activity": intelligence.competitor_activity,
+                "pricing_concerns": intelligence.pricing_concerns,
+                "promotional_schemes": intelligence.promotional_schemes,
+            }
+            if (
+                item.activity_id in intel_map
+                and item.status == ChecklistStatus.MISSED
+                and intel_map[item.activity_id]
+            ):
+                intel_item = intel_map[item.activity_id][0]
+                if intel_item.evidence:
+                    updated_assessments.append(
+                        GeminiChecklistAssessment(
+                            activity_id=item.activity_id,
+                            status=ChecklistStatus.COVERED_AND_ANSWERED,
+                            internal_substatus=InternalChecklistSubstatus.COVERED_AND_ANSWERED,
+                            evidence=intel_item.evidence,
+                            rationale=intel_item.summary,
+                        )
+                    )
+                    continue
+            if (
+                item.activity_id == "objections"
+                and intelligence.retailer_objections
+                and item.status != ChecklistStatus.COVERED_AND_ANSWERED
+                and intelligence.retailer_objections[0].evidence
+            ):
+                obj_item = intelligence.retailer_objections[0]
+                updated_assessments.append(
+                    GeminiChecklistAssessment(
+                        activity_id="objections",
+                        status=ChecklistStatus.DISCUSSED_BUT_INCOMPLETE,
+                        internal_substatus=InternalChecklistSubstatus.DISCUSSED_BUT_INCOMPLETE,
+                        evidence=obj_item.evidence,
+                        rationale=obj_item.summary,
+                    )
+                )
+                continue
             updated_assessments.append(item)
 
         return updated_intelligence, updated_assessments

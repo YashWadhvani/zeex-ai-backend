@@ -635,5 +635,71 @@ def test_groq_combined_response_normalization_prevents_schema_error() -> None:
     assert parsed.draft_coaching.strengths[0].behavior == "Checked SKUs"
 
 
+def test_compact_groq_schema_hint_stays_under_token_budget() -> None:
+    """Compact Groq schema hint must stay small so prompts + retries fit inside 8000 TPM caps."""
+    from app.models.schemas import CombinedVisitAnalysisResponse
+
+    hint = GeminiClientWrapper._build_compact_groq_schema_hint(CombinedVisitAnalysisResponse)
+    assert len(hint) < 2000
+    assert "checklist_assessments" in hint
+    assert "conversation_intelligence" in hint
+    assert "draft_coaching" in hint
+
+
+def test_groq_graceful_fallback_when_checklist_omitted_after_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If Groq returns valid intelligence without checklist_assessments even after retry, fallback succeeds without 502."""
+    import json
+    from types import SimpleNamespace
+    from app.models.schemas import CombinedVisitAnalysisResponse
+
+    settings = Settings(
+        llm_provider="groq",
+        groq_api_key="fake-groq-key",
+        groq_llm_model="openai/gpt-oss-120b",
+    )
+    wrapper = GeminiClientWrapper(settings=settings)
+
+    no_checklist_payload = json.dumps(
+        {
+            "speaker_attributions": [{"segment_index": 0, "speaker": "representative"}],
+            "conversation_intelligence": {
+                "stock_availability": [
+                    {
+                        "summary": "18 strips of Parasip 650 left",
+                        "information_type": "explicitly_stated",
+                        "evidence": "[00:22] 18 strips left",
+                    }
+                ]
+            },
+        }
+    )
+
+    class _FakeCompletions:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def create(self, **kwargs):
+            self.calls += 1
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=no_checklist_payload))],
+                usage=SimpleNamespace(prompt_tokens=100, completion_tokens=50, total_tokens=150),
+            )
+
+    fake_groq = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    monkeypatch.setattr("app.services.gemini_client.Groq", lambda **kwargs: fake_groq)
+
+    result, meta = wrapper.generate_structured_with_meta(
+        contents="prompt",
+        response_schema=CombinedVisitAnalysisResponse,
+    )
+    assert meta["model_name"] == "groq:openai/gpt-oss-120b"
+    assert len(result.conversation_intelligence.stock_availability) == 1
+    assert result.checklist_assessments == []
+
+
+
+
 
 

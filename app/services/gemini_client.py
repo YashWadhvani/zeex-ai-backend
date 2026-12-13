@@ -565,27 +565,74 @@ class GeminiClientWrapper:
         messages: List[Dict[str, str]],
         temperature: float,
     ) -> Any:
+        extra_kwargs: Dict[str, Any] = {}
+        if "gpt-oss" in model_name.lower():
+            extra_kwargs["reasoning_effort"] = "low"
         try:
             return groq_client.chat.completions.create(
                 model=model_name,
                 messages=messages,
                 response_format={"type": "json_object"},
                 temperature=temperature,
-                max_tokens=4096,
+                max_tokens=2500,
                 timeout=30.0,
+                **extra_kwargs,
             )
         except APIStatusError as exc:
             status_code = getattr(exc, "status_code", None)
-            err_msg = str(exc)[:300]
-            if status_code == 400 and "json" in err_msg.lower():
+            err_msg = str(exc)[:300].lower()
+            if status_code == 400 and ("json" in err_msg or "reasoning" in err_msg):
+                retry_kwargs = dict(extra_kwargs)
+                if "reasoning" in err_msg:
+                    retry_kwargs.pop("reasoning_effort", None)
                 return groq_client.chat.completions.create(
                     model=model_name,
                     messages=messages,
                     temperature=temperature,
-                    max_tokens=4096,
+                    max_tokens=2500,
                     timeout=30.0,
+                    **retry_kwargs,
                 )
             raise
+
+    @staticmethod
+    def _build_compact_groq_schema_hint(response_schema: Type[SchemaT]) -> str:
+        """Build a concise JSON structure specification (<350 tokens) to stay well within Groq TPM caps."""
+        fields = set(response_schema.model_fields.keys())
+        if {"conversation_intelligence", "checklist_assessments"}.issubset(fields):
+            coaching_block = ""
+            if "draft_coaching" in fields:
+                coaching_block = (
+                    ',\n  "draft_coaching": {"coaching_summary": "str", '
+                    '"strengths": [{"activity_id": "str|null", "behavior": "str", "evidence": "quote", "impact": "str"}], '
+                    '"recommendations": [{"priority": "HIGH|MEDIUM|LOW", "activity_id": "str|null", '
+                    '"identified_gap": "str", "evidence": "str|null", "recommended_action": "str", '
+                    '"reason": "str", "suggested_question": "str"}]}'
+                )
+            return (
+                "Return ONLY one valid JSON object with exact top-level keys (checklist_assessments FIRST):\n"
+                "{\n"
+                '  "checklist_assessments": [{\n'
+                '    "activity_id": "business_performance|current_demand|stock_availability|competitor_activity|pricing_concerns|product_requirements|promotional_schemes|product_movement|objections|order_replenishment_opportunities",\n'
+                '    "status": "COVERED_AND_ANSWERED|DISCUSSED_BUT_INCOMPLETE|MISSED|NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE",\n'
+                '    "internal_substatus": "COVERED_AND_ANSWERED|DISCUSSED_BUT_INCOMPLETE|MISSED|NOT_APPLICABLE|INSUFFICIENT_EVIDENCE",\n'
+                '    "evidence": "quote|null", "rationale": "str"\n'
+                "  }],\n"
+                '  "speaker_attributions": [{"segment_index": 0, "speaker": "representative|retailer|unknown", "speaker_confidence_note": "str|null"}],\n'
+                '  "conversation_intelligence": {\n'
+                '    "questions_asked": [{"question": "str", "timestamp": "MM:SS|null", "retailer_response": "str|null", "information_type": "explicitly_stated|inferred"}],\n'
+                '    "retailer_responses": [{"summary": "str", "information_type": "explicitly_stated|inferred", "evidence": "str|null", "confidence_note": "str|null"}],\n'
+                '    "business_performance": [], "current_demand": [], "stock_availability": [], "competitor_activity": [], '
+                '"pricing_concerns": [], "product_requirements": [], "promotional_schemes": [], "product_movement": [], '
+                '"retailer_objections": [], "commitments": [], "order_replenishment_opportunities": [], "follow_up_requirements": []\n'
+                "  }"
+                f"{coaching_block}\n"
+                "}\n"
+                "All 13 intelligence list fields (after questions_asked) use InsightItem objects {summary, information_type, evidence, confidence_note}."
+            )
+
+        compact_schema = _compact_json_schema(response_schema.model_json_schema())
+        return "Conform strictly to this JSON Schema:\n" + json.dumps(compact_schema, separators=(",", ":"))
 
     def _generate_with_groq(
         self,
@@ -607,26 +654,24 @@ class GeminiClientWrapper:
         else:
             user_text = "\n".join(str(part) for part in contents)
 
-        compact_schema = _compact_json_schema(response_schema.model_json_schema())
         top_keys = list(response_schema.model_fields.keys())
-        schema_json = json.dumps(compact_schema, separators=(",", ":"))
+        schema_hint = self._build_compact_groq_schema_hint(response_schema)
         sys_parts = []
         if system_instruction:
             sys_parts.append(system_instruction)
         sys_parts.append(
             f"You MUST respond with ONLY a single valid JSON object containing ALL of these exact top-level keys: "
             f"{json.dumps(top_keys)}.\n"
-            "Do NOT nest top-level keys inside another object (for example, if 'checklist_assessments' is required, "
-            "it MUST be at the top level alongside 'conversation_intelligence', never omitted or nested inside it).\n"
-            "Use [] for empty lists and null for unavailable scalar values. Conform strictly to this JSON Schema:\n"
-            + schema_json
+            "Do NOT nest top-level keys inside another object (for example, 'checklist_assessments' MUST stay at the top level).\n"
+            "Use [] for empty lists and null for unavailable scalar values.\n"
+            + schema_hint
         )
         messages = [
             {"role": "system", "content": "\n\n".join(sys_parts)},
             {"role": "user", "content": user_text},
         ]
 
-        groq_client = Groq(api_key=self.settings.groq_api_key)
+        groq_client = Groq(api_key=self.settings.groq_api_key, max_retries=0)
         groq_cache_key = self._groq_cache_key()
         active_model = _resolved_groq_model_cache.get(
             groq_cache_key,
@@ -660,9 +705,9 @@ class GeminiClientWrapper:
                 str(exc)[:300],
             )
             last_exc = exc
-            if status_code == 404:
+            if status_code in (404, 413, 429):
                 discovered = self._discover_groq_models(groq_client, active_model)
-                logger.info("Discovered active Groq models after 404: %s", discovered)
+                logger.info("Discovered active Groq models after %s: %s", status_code, discovered)
                 for candidate in discovered[:2]:
                     attempted_models.append(candidate)
                     try:
@@ -673,11 +718,12 @@ class GeminiClientWrapper:
                             temperature=temperature,
                         )
                         used_model = candidate
-                        _resolved_groq_model_cache[groq_cache_key] = candidate
-                        logger.info(
-                            "Resolved active Groq model '%s' (update GROQ_LLM_MODEL in env to skip 404).",
-                            candidate,
-                        )
+                        if status_code == 404:
+                            _resolved_groq_model_cache[groq_cache_key] = candidate
+                            logger.info(
+                                "Resolved active Groq model '%s' (update GROQ_LLM_MODEL in env to skip 404).",
+                                candidate,
+                            )
                         break
                     except (APIStatusError, RateLimitError, APIConnectionError) as retry_exc:
                         last_exc = retry_exc
@@ -690,6 +736,21 @@ class GeminiClientWrapper:
                 str(exc)[:300],
             )
             last_exc = exc
+            discovered = self._discover_groq_models(groq_client, active_model)
+            for candidate in discovered[:1]:
+                attempted_models.append(candidate)
+                try:
+                    response = self._call_groq_chat(
+                        groq_client=groq_client,
+                        model_name=candidate,
+                        messages=messages,
+                        temperature=temperature,
+                    )
+                    used_model = candidate
+                    break
+                except (APIStatusError, RateLimitError, APIConnectionError) as retry_exc:
+                    last_exc = retry_exc
+                    continue
         except Exception as exc:
             logger.exception("Unexpected error communicating with Groq LLM")
             raise AIServiceError(
@@ -755,30 +816,94 @@ class GeminiClientWrapper:
             return validated, usage_meta
         except (ValidationError, ValueError, json.JSONDecodeError) as exc:
             logger.warning(
-                "Groq JSON output failed schema validation (%s); attempting 1 corrective retry...",
+                "Groq JSON output failed schema validation (%s); attempting 1 focused retry...",
                 str(exc)[:180],
             )
-            correction_messages = [
-                *messages,
-                {"role": "assistant", "content": cleaned_json},
-                {
-                    "role": "user",
-                    "content": (
-                        f"Your previous JSON failed Pydantic validation with:\n{exc}\n\n"
-                        f"Return ONLY the complete corrected JSON object with ALL required top-level keys "
-                        f"{json.dumps(top_keys)}."
-                    ),
-                },
-            ]
+            first_dict: Optional[Dict[str, Any]] = None
             try:
-                retry_resp = groq_client.chat.completions.create(
-                    model=used_model,
-                    messages=correction_messages,
-                    response_format={"type": "json_object"},
-                    temperature=temperature,
-                    max_tokens=4096,
-                    timeout=30.0,
+                parsed_first = json.loads(cleaned_json)
+                if isinstance(parsed_first, dict):
+                    first_dict = parsed_first
+            except Exception:
+                first_dict = None
+
+            needs_only_checklist = (
+                first_dict is not None
+                and "checklist_assessments" in response_schema.model_fields
+                and isinstance(first_dict.get("conversation_intelligence"), dict)
+                and not first_dict.get("checklist_assessments")
+            )
+
+            if needs_only_checklist and first_dict is not None:
+                # Focused low-token call: generate ONLY the missing checklist_assessments (+ draft_coaching if needed)
+                ci_summary = json.dumps(first_dict["conversation_intelligence"], ensure_ascii=False)[:3500]
+                want_coaching = (
+                    "draft_coaching" in response_schema.model_fields
+                    and not first_dict.get("draft_coaching")
                 )
+                extra_coaching = (
+                    ' and "draft_coaching" ({coaching_summary, strengths, recommendations})'
+                    if want_coaching
+                    else ""
+                )
+                correction_messages = [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Return ONLY valid JSON containing \"checklist_assessments\" (all 10 items with activity_id in: "
+                            "business_performance, current_demand, stock_availability, competitor_activity, pricing_concerns, "
+                            "product_requirements, promotional_schemes, product_movement, objections, "
+                            "order_replenishment_opportunities; status in COVERED_AND_ANSWERED|DISCUSSED_BUT_INCOMPLETE|MISSED|"
+                            "NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE; internal_substatus; evidence; rationale)"
+                            + extra_coaching
+                            + "."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": f"Evaluate all 10 checklist items from this extracted intelligence:\n{ci_summary}",
+                    },
+                ]
+            else:
+                correction_messages = [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Repair the JSON object so it strictly matches all required keys and includes ALL 10 checklist_assessments.\n"
+                            + schema_hint
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Fix this JSON (validation error: {str(exc)[:280]}). "
+                            f"Return ONLY valid JSON with all keys {json.dumps(top_keys)}:\n"
+                            + cleaned_json[:5000]
+                        ),
+                    },
+                ]
+            try:
+                try:
+                    retry_resp = self._call_groq_chat(
+                        groq_client=groq_client,
+                        model_name=used_model,
+                        messages=correction_messages,
+                        temperature=temperature,
+                    )
+                except (APIStatusError, RateLimitError) as tpm_exc:
+                    if getattr(tpm_exc, "status_code", None) in (413, 429):
+                        alt_models = self._discover_groq_models(groq_client, used_model)
+                        if not alt_models:
+                            raise
+                        used_model = alt_models[0]
+                        retry_resp = self._call_groq_chat(
+                            groq_client=groq_client,
+                            model_name=used_model,
+                            messages=correction_messages,
+                            temperature=temperature,
+                        )
+                    else:
+                        raise
                 retry_choices = getattr(retry_resp, "choices", None) or []
                 retry_raw = ""
                 if retry_choices:
@@ -791,8 +916,46 @@ class GeminiClientWrapper:
                     usage_meta["output_tokens"] += int(getattr(retry_usage, "completion_tokens", 0) or 0)
                     usage_meta["total_tokens"] += int(getattr(retry_usage, "total_tokens", 0) or 0)
                     usage_meta["has_usage_metadata"] = True
-                return self._validate_groq_json(retry_clean, response_schema), usage_meta
+
+                if needs_only_checklist and first_dict is not None:
+                    try:
+                        retry_obj = json.loads(retry_clean)
+                        if isinstance(retry_obj, dict):
+                            merged = dict(first_dict)
+                            for k in ("checklist_assessments", "assessments", "checklist", "draft_coaching", "coaching"):
+                                if retry_obj.get(k):
+                                    merged[k] = retry_obj[k]
+                            retry_clean = json.dumps(merged, ensure_ascii=False)
+                    except Exception:
+                        pass
+
+                return (
+                    self._validate_groq_json(
+                        retry_clean,
+                        response_schema,
+                        allow_empty_checklist=True,
+                    ),
+                    usage_meta,
+                )
             except Exception as retry_exc:
+                # If the initial payload ALREADY extracted conversation_intelligence, never crash with 502:
+                # allow deterministic checklist synthesis downstream in AIAnalysisService.
+                if first_dict is not None and isinstance(first_dict.get("conversation_intelligence"), dict):
+                    try:
+                        logger.warning(
+                            "Groq checklist retry failed (%s); falling back to deterministic checklist verification.",
+                            str(retry_exc)[:180],
+                        )
+                        return (
+                            self._validate_groq_json(
+                                cleaned_json,
+                                response_schema,
+                                allow_empty_checklist=True,
+                            ),
+                            usage_meta,
+                        )
+                    except Exception:
+                        pass
                 logger.warning("Groq JSON corrective retry failed: %s", retry_exc)
                 raise AIServiceError(
                     "Groq AI response did not match the expected structured format.",
@@ -805,7 +968,12 @@ class GeminiClientWrapper:
                 ) from exc
 
     @staticmethod
-    def _validate_groq_json(raw_json: str, response_schema: Type[SchemaT]) -> SchemaT:
+    def _validate_groq_json(
+        raw_json: str,
+        response_schema: Type[SchemaT],
+        *,
+        allow_empty_checklist: bool = False,
+    ) -> SchemaT:
         """Normalize common LLM JSON nesting/key/enum quirks before strict Pydantic validation."""
         data = json.loads(raw_json)
         if isinstance(data, dict) and len(data) == 1:
@@ -842,6 +1010,9 @@ class GeminiClientWrapper:
                         if ci.get(key):
                             data["checklist_assessments"] = ci.pop(key)
                             break
+
+                if allow_empty_checklist and "checklist_assessments" not in data:
+                    data["checklist_assessments"] = []
 
                 raw_ca = data.get("checklist_assessments")
                 if isinstance(raw_ca, dict):
