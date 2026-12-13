@@ -1,14 +1,5 @@
 """FastAPI application entrypoint for Zeex AI - AI-Powered Sales Coach."""
 
-import os
-
-# Prevent ONNX Runtime / OpenMP thread-affinity crashes in constrained Linux containers (e.g. Render)
-os.environ.setdefault("ORT_DISABLE_CPU_AFFINITY", "1")
-os.environ.setdefault("OMP_NUM_THREADS", "1")
-os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-os.environ.setdefault("MKL_NUM_THREADS", "1")
-os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
-
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -162,8 +153,8 @@ def create_app() -> FastAPI:
             status="healthy" if db_status == "connected" else "degraded",
             app_name=settings.app_name,
             version=settings.app_version,
-            stt_engine="faster-whisper" if settings.stt_provider == "whisper" else "gemini",
-            whisper_model=settings.whisper_model_size,
+            stt_engine="speech_recognition",
+            stt_language=settings.stt_language,
             gemini_configured=settings.is_gemini_configured,
             gemini_model=settings.gemini_model,
             database_status=db_status,

@@ -5,7 +5,7 @@ import uuid
 from datetime import date
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, File, Form, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import (
@@ -27,6 +27,7 @@ from app.models.schemas import (
     TokenUsageSummary,
     TranscriptData,
     VisitAnalysisData,
+    VisitListData,
 )
 from app.services.ai_analysis_service import AIAnalysisService
 from app.services.audio_service import AudioService
@@ -126,7 +127,7 @@ def _build_token_usage_summary(
     summary="Analyze an uploaded field-sales visit recording",
     description=(
         "Accepts a WAV (.wav) or M4A (.m4a) audio recording via multipart/form-data, "
-        "validates the audio, transcribes it with local Whisper STT (or Gemini STT if configured), "
+        "validates the audio, transcribes it with Python SpeechRecognition, "
         "sends the transcript to Gemini for speaker attribution and structured sales intelligence, "
         "evaluates the 10-activity sales checklist deterministically in Python, "
         "generates evidence-grounded AI coaching recommendations, records performance metrics, "
@@ -264,6 +265,39 @@ async def analyze_visit(
         success=True,
         message="Visit audio analyzed successfully.",
         data=saved_visit,
+    )
+
+
+@router.get(
+    "",
+    response_model=APIResponse[VisitListData],
+    summary="List all visits ordered newest-first (for Recent Visits)",
+    description=(
+        "Returns paginated visit summaries ordered by creation time descending, "
+        "suitable for rendering a Recent Visits list in the Flutter app. "
+        "Optionally filter by representative_name."
+    ),
+)
+def list_visits(
+    limit: int = Query(default=20, ge=1, le=100, description="Max visits to return"),
+    offset: int = Query(default=0, ge=0, description="Pagination offset"),
+    representative_name: Optional[str] = Query(
+        default=None,
+        description="Optional case-insensitive filter on representative name",
+    ),
+    db: Session = Depends(get_db),
+    performance_service: PerformanceService = Depends(get_performance_service),
+) -> APIResponse[VisitListData]:
+    visit_list = performance_service.list_visits(
+        db,
+        limit=limit,
+        offset=offset,
+        representative_name=representative_name,
+    )
+    return APIResponse(
+        success=True,
+        message="Visits retrieved.",
+        data=visit_list,
     )
 
 

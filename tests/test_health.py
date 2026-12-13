@@ -12,8 +12,9 @@ def test_health_endpoint_returns_ok(client: TestClient) -> None:
     assert body["message"] == "Service is running."
     assert body["data"]["status"] == "healthy"
     assert body["data"]["database_status"] == "connected"
-    assert body["data"]["stt_engine"] == "faster-whisper"
-    assert "whisper_model" in body["data"]
+    assert body["data"]["stt_engine"] == "speech_recognition"
+    assert "stt_language" in body["data"]
+    assert "gemini_configured" in body["data"]
     assert "gemini_configured" in body["data"]
     assert "gemini_model" in body["data"]
     assert response.headers.get("access-control-allow-origin") == "*"

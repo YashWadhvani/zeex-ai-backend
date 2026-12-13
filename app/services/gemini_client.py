@@ -3,6 +3,7 @@
 import hashlib
 import logging
 import re
+import time
 from typing import Any, Dict, List, Optional, Tuple, Type, TypeVar
 
 from google import genai
@@ -41,6 +42,14 @@ def _is_not_found_error(exc: APIError) -> bool:
         return True
     msg = str(exc).upper()
     return "404" in msg or "NOT_FOUND" in msg
+
+
+def _is_transient_error(exc: APIError) -> bool:
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if code in (429, 500, 502, 503, 504):
+        return True
+    msg = str(exc).upper()
+    return any(tok in msg for tok in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED"))
 
 
 def _extract_version_tuple(model_name: str) -> Tuple[int, ...]:
@@ -158,7 +167,8 @@ class GeminiClientWrapper:
         response = None
         used_model = active_model
         try:
-            response = client.models.generate_content(
+            response = self._call_with_transient_retry(
+                client=client,
                 model=active_model,
                 contents=contents,
                 config=config,
@@ -176,7 +186,8 @@ class GeminiClientWrapper:
                 for candidate in candidates[:3]:
                     try:
                         logger.info("Retrying Gemini request with discovered model '%s'", candidate)
-                        response = client.models.generate_content(
+                        response = self._call_with_transient_retry(
+                            client=client,
                             model=candidate,
                             contents=contents,
                             config=config,
@@ -257,6 +268,35 @@ class GeminiClientWrapper:
                 status_code=502,
                 error_code="AI_SCHEMA_VALIDATION_ERROR",
             ) from exc
+
+    @staticmethod
+    def _call_with_transient_retry(
+        *,
+        client: genai.Client,
+        model: str,
+        contents: List[Any] | str,
+        config: dict[str, Any],
+        max_retries: int = 2,
+    ) -> Any:
+        for attempt in range(max_retries + 1):
+            try:
+                return client.models.generate_content(
+                    model=model,
+                    contents=contents,
+                    config=config,
+                )
+            except APIError as exc:
+                if _is_transient_error(exc) and attempt < max_retries:
+                    delay = float(attempt + 1)
+                    logger.warning(
+                        "Transient Gemini error (%s) on model '%s'; retrying in %.1fs...",
+                        getattr(exc, "code", None) or getattr(exc, "status_code", "transient"),
+                        model,
+                        delay,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise
 
     def get_sdk_client(self) -> genai.Client:
         """Expose configured SDK client for transient operations."""

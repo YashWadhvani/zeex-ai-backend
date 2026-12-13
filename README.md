@@ -1,6 +1,6 @@
 # Zeex AI – AI-Powered Sales Coach (Backend)
 
-Python FastAPI backend for **Zeex AI – AI-Powered Sales Coach**. It processes recorded field-sales conversations (`.wav` and `.m4a`) between sales representatives and retailers/pharmacists using **local Whisper STT (`faster-whisper`)** for speech-to-text transcription, passes the transcript to **Google Gemini (`google-genai` SDK)** for speaker role attribution, 14-dimension conversation intelligence, and checklist evidence classification, scores visits using **deterministic local Python logic**, generates grounded coaching recommendations, and serves supervisor performance intelligence over REST APIs for Flutter integration.
+Python FastAPI backend for **Zeex AI – AI-Powered Sales Coach**. It processes recorded field-sales conversations (`.wav` and `.m4a`) between sales representatives and retailers/pharmacists using Python's **`SpeechRecognition`** library (with bundled `imageio-ffmpeg` for M4A → PCM WAV decoding) for speech-to-text transcription, passes the transcript to **Google Gemini (`google-genai` SDK)** for speaker role attribution, 14-dimension conversation intelligence, and checklist evidence classification, scores visits using **deterministic local Python logic**, generates evidence-grounded coaching recommendations, and serves supervisor performance intelligence over REST APIs for Flutter integration.
 
 ---
 
@@ -15,8 +15,8 @@ app/
     supervisor.py              # GET /api/supervisor/dashboard
   services/
     audio_service.py           # WAV/M4A extension, MIME, size & binary header validation
-    gemini_client.py           # Shared google-genai SDK wrapper with Pydantic structured outputs
-    transcription_service.py   # Local faster-whisper STT transcription (ephemeral temp file cleanup)
+    gemini_client.py           # Shared google-genai SDK wrapper with 404 discovery & 503 retries
+    transcription_service.py   # SpeechRecognition chunked STT + imageio-ffmpeg M4A->WAV conversion
     ai_analysis_service.py     # Gemini speaker attribution, 14-dimension intelligence & checklist classification
     checklist_service.py       # Deterministic local Python checklist scoring engine
     coaching_service.py        # Grounded AI coaching recommendation engine
@@ -69,16 +69,14 @@ tests/
    ```bash
    cp .env.example .env
    ```
-   Edit `.env` and set your Google Gemini API key (and optional local Whisper settings):
+   Edit `.env` and set your Google Gemini API key (and optional SpeechRecognition settings):
    ```env
    GEMINI_API_KEY=your_actual_gemini_api_key
    GEMINI_MODEL=gemini-2.5-flash
-   STT_PROVIDER=whisper
-   WHISPER_MODEL_SIZE=base
-   WHISPER_DEVICE=cpu
-   WHISPER_COMPUTE_TYPE=int8
+   STT_LANGUAGE=en-IN
+   STT_CHUNK_SECONDS=30
    ```
-   > **Notes:** `.env` is excluded via `.gitignore`. Never commit API keys. On first transcription with `STT_PROVIDER=whisper` (default), `faster-whisper` automatically downloads the selected Whisper weights (e.g. `base`) locally and runs without any OpenAI API key. Set `STT_PROVIDER=gemini` only if you want to compare Gemini native audio STT accuracy and latency against local Whisper.
+   > **Notes:** `.env` is excluded via `.gitignore`. Never commit API keys. SpeechRecognition runs with zero API key needed for STT and minimal RAM on Render.
 
 ---
 
@@ -104,10 +102,11 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 
 ## Deploying to Render
 
+- **Build command:** `pip install -r requirements.txt`
 - **Start command:** `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
-- **Recommended Render Free Tier (512 MB RAM) env vars:**
-  - Set `STT_PROVIDER=gemini` (uses Gemini native audio with zero local Whisper RAM overhead), **or**
-  - Keep `STT_PROVIDER=whisper` with `WHISPER_MODEL_SIZE=tiny`, `WHISPER_VAD_FILTER=false`, `WHISPER_CPU_THREADS=2`, and `STT_FALLBACK_TO_GEMINI=true` so container thread/memory limits do not fail transcription.
+- **Required Render Environment Variables:**
+  - `GEMINI_API_KEY`
+  - *(Optional)* `GEMINI_MODEL=gemini-2.5-flash`, `STT_LANGUAGE=en-IN`, `STT_CHUNK_SECONDS=30`
 
 ---
 
@@ -153,8 +152,8 @@ Check service status, database connectivity, and Gemini configuration.
     "status": "healthy",
     "app_name": "Zeex AI - AI-Powered Sales Coach API",
     "version": "1.0.0",
-    "stt_engine": "faster-whisper",
-    "whisper_model": "base",
+    "stt_engine": "speech_recognition",
+    "stt_language": "en-IN",
     "gemini_configured": true,
     "gemini_model": "gemini-2.5-flash",
     "database_status": "connected",
@@ -325,19 +324,65 @@ curl -X POST "http://localhost:8000/api/visits/analyze" \
 
 ---
 
-### 3. `GET /api/visits/{visit_id}`
+### 3. `GET /api/visits`
+Returns all persisted visits ordered newest-first for the Flutter **Recent Visits** feed.
+
+**Query Parameters:**
+- `limit` *(int, default `20`, max `100`)*
+- `offset` *(int, default `0`)*
+- `representative_name` *(string, optional)* — case-insensitive substring filter
+
+**Example Response (`200 OK`):**
+```json
+{
+  "success": true,
+  "message": "Visits retrieved.",
+  "data": {
+    "total_count": 1,
+    "limit": 20,
+    "offset": 0,
+    "visits": [
+      {
+        "visit_id": "9f6b4b3a-7b3d-4c88-8b2f-2d7c49a7f101",
+        "representative_name": "Karan Mehta",
+        "retailer_name": "Sunrise Pharmacy",
+        "retailer_type": "Retail Pharmacy",
+        "visit_date": "2026-12-12",
+        "audio_filename": "sample_visit.wav",
+        "audio_format": "wav",
+        "audio_duration_seconds": 83.09,
+        "detected_language": "English",
+        "visit_score": 55.56,
+        "earned_points": 5.0,
+        "applicable_points": 9.0,
+        "covered_count": 5,
+        "incomplete_count": 0,
+        "missed_count": 4,
+        "not_applicable_count": 1,
+        "total_recommendations": 4,
+        "high_priority_count": 2,
+        "needs_human_review": true,
+        "is_simulated": false,
+        "created_at": "2026-12-12T08:46:12.123456Z"
+      }
+    ]
+  }
+}
+```
+
+### 4. `GET /api/visits/{visit_id}`
 Returns the complete persisted `VisitAnalysisData` payload for `visit_id` (`404` if not found).
 
-### 4. `GET /api/visits/{visit_id}/transcript`
+### 5. `GET /api/visits/{visit_id}/transcript`
 Returns `TranscriptData` (`primary_language`, `secondary_languages`, `segments`, `full_transcript`, `transcription_notes`).
 
-### 5. `GET /api/visits/{visit_id}/checklist`
+### 6. `GET /api/visits/{visit_id}/checklist`
 Returns `ChecklistEvaluationData` (`summary`, all 10 `items`, and `gaps`).
 
-### 6. `GET /api/visits/{visit_id}/coaching`
+### 7. `GET /api/visits/{visit_id}/coaching`
 Returns `CoachingData` (`coaching_summary`, priority counts, and `recommendations` with `implementation_status`).
 
-### 7. `GET /api/supervisor/dashboard`
+### 8. `GET /api/supervisor/dashboard`
 Query parameter: `include_simulated` (`bool`, default `true`).
 
 Aggregates representative visit scores, repeated missed checklist activities, coaching recommendations, and implementation statuses. Simulated POC records are explicitly labeled with `"is_simulated": true` and explained in `simulation_notice`.

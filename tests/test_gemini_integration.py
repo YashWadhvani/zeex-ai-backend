@@ -1,13 +1,14 @@
-"""Tests for local Whisper STT and google-genai Gemini analysis integration."""
+"""Tests for SpeechRecognition STT and google-genai Gemini analysis integration."""
 
 import os
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import speech_recognition as sr
 
 from app.core.config import Settings
-from app.core.exceptions import ConfigurationError
+from app.core.exceptions import AIServiceError, ConfigurationError
 from app.models.schemas import (
     ChecklistStatus,
     ConversationIntelligenceData,
@@ -39,24 +40,22 @@ def test_missing_gemini_key_raises_configuration_error() -> None:
     assert exc_info.value.error_code == "GEMINI_NOT_CONFIGURED"
 
 
-def test_whisper_transcribes_audio_with_timestamps_and_cleans_up_temp_file() -> None:
-    captured_paths: list[str] = []
+def test_speech_recognition_transcribes_wav_with_timestamps_and_duration() -> None:
+    mock_recognizer = MagicMock(spec=sr.Recognizer)
+    mock_recognizer.record.side_effect = [
+        sr.AudioData(b"\x01\x00" * 1600, 8000, 2),
+        sr.AudioData(b"\x02\x00" * 1600, 8000, 2),
+    ]
+    mock_recognizer.recognize_google.side_effect = [
+        {"alternative": [{"transcript": "Hello, how are syrup sales moving?", "confidence": 0.92}]},
+        {"alternative": [{"transcript": "Very well, need 10 more packs.", "confidence": 0.89}]},
+    ]
 
-    class FakeWhisperModel:
-        def transcribe(self, path: str, beam_size: int = 5, vad_filter: bool = True):
-            captured_paths.append(path)
-            assert os.path.exists(path)
-            segments = [
-                SimpleNamespace(start=1.2, end=4.8, text=" Hello, how are syrup sales moving? "),
-                SimpleNamespace(start=5.1, end=9.6, text=" Very well, need 10 more packs. "),
-            ]
-            info = SimpleNamespace(language="en", language_probability=0.97)
-            return iter(segments), info
+    settings = Settings(stt_language="en-IN", stt_chunk_seconds=5)
+    service = TranscriptionService(settings=settings, recognizer=mock_recognizer)
 
-    settings = Settings(whisper_model_size="base", whisper_device="cpu", whisper_compute_type="int8")
-    service = TranscriptionService(settings=settings, whisper_model=FakeWhisperModel())
-
-    wav_bytes = make_valid_wav_bytes()
+    # 6 seconds of silent PCM WAV so 2 chunks of <=5s are processed
+    wav_bytes = make_valid_wav_bytes(duration_ms=6000)
     audio = ValidatedAudio(
         filename="visit_sample.wav",
         audio_format="wav",
@@ -66,27 +65,29 @@ def test_whisper_transcribes_audio_with_timestamps_and_cleans_up_temp_file() -> 
     )
 
     result = service.transcribe(audio)
-    assert len(captured_paths) == 1
-    # Temp audio file must be removed immediately after Whisper finishes
-    assert not os.path.exists(captured_paths[0])
-
     assert result.primary_language == "English"
+    assert result.audio_duration_seconds == 6.0
+    assert result.stt_engine_used == "speech_recognition:google_web_speech(en-IN)"
     assert result.timestamps_preserved is True
     assert result.speaker_identification_feasible is False
+    assert result.needs_human_review is False
     assert len(result.segments) == 2
-    assert result.segments[0].start_timestamp == "00:01"
+    assert result.segments[0].start_timestamp == "00:00"
     assert result.segments[0].end_timestamp == "00:05"
-    assert result.segments[0].speaker == SpeakerRole.UNKNOWN
+    assert result.segments[0].confidence_score == 0.92
+    assert result.segments[1].start_timestamp == "00:05"
+    assert result.segments[1].end_timestamp == "00:06"
     assert result.segments[0].text == "Hello, how are syrup sales moving?"
 
 
-def test_whisper_handles_silence_without_fabricating_speech() -> None:
-    class SilentWhisperModel:
-        def transcribe(self, path: str, beam_size: int = 5, vad_filter: bool = True):
-            return iter([]), SimpleNamespace(language="en", language_probability=0.4)
+def test_speech_recognition_handles_silence_without_fabricating_speech() -> None:
+    mock_recognizer = MagicMock(spec=sr.Recognizer)
+    mock_recognizer.record.return_value = sr.AudioData(b"\x00\x00" * 800, 8000, 2)
+    mock_recognizer.recognize_google.side_effect = sr.UnknownValueError()
 
-    service = TranscriptionService(whisper_model=SilentWhisperModel())
-    wav_bytes = make_valid_wav_bytes()
+    settings = Settings(stt_language="en-IN", stt_chunk_seconds=30)
+    service = TranscriptionService(settings=settings, recognizer=mock_recognizer)
+    wav_bytes = make_valid_wav_bytes(duration_ms=500)
     audio = ValidatedAudio(
         filename="silent.wav",
         audio_format="wav",
@@ -102,46 +103,27 @@ def test_whisper_handles_silence_without_fabricating_speech() -> None:
     assert result.needs_human_review is True
 
 
-def test_whisper_flags_uncertain_segments_and_requests_human_review_without_altering_text() -> None:
-    class UncertainWhisperModel:
-        def transcribe(
-            self,
-            path: str,
-            beam_size: int = 5,
-            vad_filter: bool = True,
-            word_timestamps: bool = True,
-            condition_on_previous_text: bool = False,
-        ):
-            segments = [
-                SimpleNamespace(
-                    start=22.0,
-                    end=27.0,
-                    text="I think Parasip 650, I have been 18 steps left.",
-                    avg_logprob=-1.05,
-                    no_speech_prob=0.1,
-                    words=[
-                        SimpleNamespace(word="18", probability=0.88),
-                        SimpleNamespace(word="steps", probability=0.31),
-                        SimpleNamespace(word="left.", probability=0.85),
-                    ],
-                ),
-                SimpleNamespace(
-                    start=48.0,
-                    end=52.0,
-                    text="Then better send me 10 more for off-cuter ml.",
-                    avg_logprob=-0.95,
-                    no_speech_prob=0.1,
-                    words=[
-                        SimpleNamespace(word="10", probability=0.90),
-                        SimpleNamespace(word="off-cuter", probability=0.22),
-                    ],
-                ),
+def test_speech_recognition_flags_low_confidence_without_altering_text() -> None:
+    mock_recognizer = MagicMock(spec=sr.Recognizer)
+    mock_recognizer.record.side_effect = [
+        sr.AudioData(b"\x01\x00" * 1600, 8000, 2),
+        sr.AudioData(b"\x02\x00" * 1600, 8000, 2),
+    ]
+    mock_recognizer.recognize_google.side_effect = [
+        {
+            "alternative": [
+                {
+                    "transcript": "I think Parasip 650 I have 18 steps left",
+                    "confidence": 0.51,
+                }
             ]
-            info = SimpleNamespace(language="en", language_probability=0.42, duration=83.09)
-            return iter(segments), info
+        },
+        sr.UnknownValueError(),
+    ]
 
-    service = TranscriptionService(whisper_model=UncertainWhisperModel())
-    wav_bytes = make_valid_wav_bytes()
+    settings = Settings(stt_language="en-IN", stt_chunk_seconds=5)
+    service = TranscriptionService(settings=settings, recognizer=mock_recognizer)
+    wav_bytes = make_valid_wav_bytes(duration_ms=6000)
     audio = ValidatedAudio(
         filename="uncertain.wav",
         audio_format="wav",
@@ -151,56 +133,38 @@ def test_whisper_flags_uncertain_segments_and_requests_human_review_without_alte
     )
 
     result = service.transcribe(audio)
-    # Original transcript text must NEVER be silently rewritten
-    assert result.segments[0].text == "I think Parasip 650, I have been 18 steps left."
-    assert result.segments[1].text == "Then better send me 10 more for off-cuter ml."
+    # Verbatim text must NEVER be silently rewritten
+    assert result.segments[0].text == "I think Parasip 650 I have 18 steps left"
     assert result.segments[0].is_uncertain is True
+    assert result.segments[0].confidence_score == 0.51
+    assert result.segments[1].text == "[inaudible]"
     assert result.segments[1].is_uncertain is True
-    assert "steps" in (result.segments[0].uncertainty_reason or "")
-    assert "off-cuter" in (result.segments[1].uncertainty_reason or "")
-    assert result.language_confidence == 0.42
-    assert result.audio_duration_seconds == 83.09
     assert result.needs_human_review is True
     assert len(result.review_reasons) >= 1
 
 
-def test_whisper_retries_without_vad_when_vad_fails() -> None:
-    calls: list[bool] = []
+def test_speech_recognition_request_error_maps_to_502() -> None:
+    mock_recognizer = MagicMock(spec=sr.Recognizer)
+    mock_recognizer.record.return_value = sr.AudioData(b"\x00\x00" * 800, 8000, 2)
+    mock_recognizer.recognize_google.side_effect = sr.RequestError("network timeout")
 
-    class VadFailingWhisperModel:
-        def transcribe(
-            self,
-            path: str,
-            beam_size: int = 5,
-            vad_filter: bool = True,
-            word_timestamps: bool = True,
-            condition_on_previous_text: bool = False,
-        ):
-            calls.append(vad_filter)
-            if vad_filter:
-                raise RuntimeError("onnxruntime pthread_setaffinity_np failed")
-            return (
-                iter([SimpleNamespace(start=0.0, end=2.0, text="Hello store.")]),
-                SimpleNamespace(language="en", language_probability=0.95, duration=2.0),
-            )
-
-    settings = Settings(whisper_vad_filter=True)
-    service = TranscriptionService(settings=settings, whisper_model=VadFailingWhisperModel())
-    wav_bytes = make_valid_wav_bytes()
+    service = TranscriptionService(recognizer=mock_recognizer)
+    wav_bytes = make_valid_wav_bytes(duration_ms=500)
     audio = ValidatedAudio(
-        filename="render_vad.wav",
+        filename="timeout.wav",
         audio_format="wav",
         mime_type="audio/wav",
         size_bytes=len(wav_bytes),
         content=wav_bytes,
     )
 
-    result = service.transcribe(audio)
-    assert calls == [True, False]
-    assert result.segments[0].text == "Hello store."
+    with pytest.raises(AIServiceError) as exc_info:
+        service.transcribe(audio)
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.error_code == "STT_REQUEST_ERROR"
 
 
-def test_ai_analysis_receives_whisper_transcript_and_applies_speaker_labels(
+def test_ai_analysis_receives_transcript_and_applies_speaker_labels(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     settings = Settings(gemini_api_key="fake-test-key", gemini_model="gemini-2.5-flash")
@@ -236,7 +200,7 @@ def test_ai_analysis_receives_whisper_transcript_and_applies_speaker_labels(
     )
     monkeypatch.setattr("app.services.gemini_client.genai.Client", lambda api_key: mock_sdk_client)
 
-    whisper_transcript = TranscriptData(
+    stt_transcript = TranscriptData(
         primary_language="English",
         secondary_languages=[],
         speaker_identification_feasible=False,
@@ -261,17 +225,15 @@ def test_ai_analysis_receives_whisper_transcript_and_applies_speaker_labels(
     )
 
     service = AIAnalysisService(gemini_client=GeminiClientWrapper(settings=settings))
-    analysis = service.analyze_conversation(whisper_transcript, checklist_activities)
+    analysis = service.analyze_conversation(stt_transcript, checklist_activities)
 
-    # All 10 checklist activities are normalized even if Gemini omits some
     assert len(analysis.checklist_assessments) == 10
     mock_sdk_client.models.generate_content.assert_called_once()
 
-    enriched = service.apply_speaker_attributions(whisper_transcript, analysis.speaker_attributions)
+    enriched = service.apply_speaker_attributions(stt_transcript, analysis.speaker_attributions)
     assert enriched.speaker_identification_feasible is True
     assert enriched.segments[0].speaker == SpeakerRole.REPRESENTATIVE
     assert enriched.segments[1].speaker == SpeakerRole.RETAILER
-    # Whisper verbatim text and timestamps remain untouched
     assert enriched.segments[0].text == "How much stock do you have left?"
     assert enriched.segments[0].start_timestamp == "00:00"
 
@@ -321,6 +283,45 @@ def test_gemini_404_auto_discovers_active_model(monkeypatch: pytest.MonkeyPatch)
     )
     assert isinstance(result, GeminiConversationAnalysisResponse)
     assert mock_sdk_client.models.generate_content.call_count == 2
+
+
+def test_gemini_retries_transient_503_and_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
+    from google.genai.errors import APIError
+
+    class Fake503Error(APIError):
+        def __init__(self) -> None:
+            Exception.__init__(self, "503 Service Unavailable")
+            self.code = 503
+
+    settings = Settings(gemini_api_key="fake-503-retry-key", gemini_model="gemini-3.6-flash")
+    mock_sdk_client = MagicMock()
+    expected_response = GeminiConversationAnalysisResponse(
+        speaker_attributions=[],
+        conversation_intelligence=ConversationIntelligenceData(),
+        checklist_assessments=[],
+    )
+    attempts = {"count": 0}
+
+    def _side_effect(*, model: str, contents, config):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise Fake503Error()
+        return SimpleNamespace(
+            parsed=expected_response,
+            text=expected_response.model_dump_json(),
+        )
+
+    mock_sdk_client.models.generate_content.side_effect = _side_effect
+    monkeypatch.setattr("app.services.gemini_client.genai.Client", lambda api_key: mock_sdk_client)
+    monkeypatch.setattr("app.services.gemini_client.time.sleep", lambda _: None)
+
+    wrapper = GeminiClientWrapper(settings=settings)
+    result = wrapper.generate_structured(
+        contents="test prompt",
+        response_schema=GeminiConversationAnalysisResponse,
+    )
+    assert isinstance(result, GeminiConversationAnalysisResponse)
+    assert attempts["count"] == 2
 
 
 @pytest.mark.skipif(

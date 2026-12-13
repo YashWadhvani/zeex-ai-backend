@@ -6,7 +6,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
@@ -27,6 +27,8 @@ from app.models.schemas import (
     SupervisorDashboardData,
     TranscriptData,
     VisitAnalysisData,
+    VisitListData,
+    VisitListItem,
     VisitMetadata,
     VisitScorePoint,
 )
@@ -202,6 +204,69 @@ class PerformanceService:
         db.refresh(visit_record)
 
         return self._record_to_visit_analysis(visit_record)
+
+    def list_visits(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        offset: int = 0,
+        representative_name: Optional[str] = None,
+    ) -> VisitListData:
+        """Return paginated visit summaries ordered newest-first for recent visits UI."""
+        base_stmt = select(VisitRecord)
+        count_stmt = select(func.count()).select_from(VisitRecord)
+
+        if representative_name and representative_name.strip():
+            pattern = f"%{representative_name.strip()}%"
+            base_stmt = base_stmt.where(VisitRecord.representative_name.ilike(pattern))
+            count_stmt = count_stmt.where(VisitRecord.representative_name.ilike(pattern))
+
+        total_count = int(db.scalar(count_stmt) or 0)
+        records = db.scalars(
+            base_stmt.order_by(VisitRecord.created_at.desc())
+            .offset(offset)
+            .limit(limit)
+        ).all()
+
+        items: List[VisitListItem] = []
+        for record in records:
+            transcript = TranscriptData.model_validate_json(record.transcript_json)
+            checklist = ChecklistEvaluationData.model_validate_json(record.checklist_json)
+            coaching = CoachingData.model_validate_json(record.coaching_json)
+
+            items.append(
+                VisitListItem(
+                    visit_id=record.id,
+                    representative_name=record.representative_name,
+                    retailer_name=record.retailer_name,
+                    retailer_type=record.retailer_type,
+                    visit_date=record.visit_date,
+                    audio_filename=record.audio_filename,
+                    audio_format=record.audio_format,
+                    audio_duration_seconds=transcript.audio_duration_seconds,
+                    detected_language=record.detected_language,
+                    visit_score=record.visit_score,
+                    earned_points=record.earned_points,
+                    applicable_points=record.applicable_points,
+                    covered_count=checklist.summary.covered_count,
+                    incomplete_count=checklist.summary.incomplete_count,
+                    missed_count=checklist.summary.missed_count,
+                    not_applicable_count=checklist.summary.not_applicable_count,
+                    total_recommendations=coaching.total_recommendations,
+                    high_priority_count=coaching.high_priority_count,
+                    needs_human_review=transcript.needs_human_review,
+                    is_simulated=record.is_simulated,
+                    created_at=record.created_at,
+                )
+            )
+
+        return VisitListData(
+            total_count=total_count,
+            limit=limit,
+            offset=offset,
+            visits=items,
+        )
 
     def get_visit_analysis(self, db: Session, visit_id: str) -> VisitAnalysisData:
         record = self._get_visit_or_404(db, visit_id)

@@ -30,6 +30,7 @@ from app.models.schemas import (
     TranscriptData,
     TranscriptSegment,
     VisitAnalysisData,
+    VisitListData,
 )
 from app.services.ai_analysis_service import AIAnalysisService
 from app.services.audio_service import ValidatedAudio
@@ -372,3 +373,45 @@ def test_get_nonexistent_visit_returns_404(client: TestClient) -> None:
     body = resp.json()
     assert body["success"] is False
     assert body["error"]["code"] == "NOT_FOUND"
+
+
+def test_list_visits_for_recent_visits_feed(client: TestClient) -> None:
+    _override_ai_services(client)
+
+    empty_resp = client.get("/api/visits")
+    assert empty_resp.status_code == 200
+    empty_data = APIResponse[VisitListData].model_validate(empty_resp.json()).data
+    assert empty_data.total_count == 0
+    assert empty_data.visits == []
+
+    wav_bytes = make_valid_wav_bytes()
+    first = client.post(
+        "/api/visits/analyze",
+        data={"representative_name": "Karan Mehta", "retailer_name": "Sunrise Pharmacy"},
+        files={"audio": ("call_1.wav", wav_bytes, "audio/wav")},
+    )
+    second = client.post(
+        "/api/visits/analyze",
+        data={"representative_name": "Neha Verma", "retailer_name": "City Chemist"},
+        files={"audio": ("call_2.wav", wav_bytes, "audio/wav")},
+    )
+    assert first.status_code == 201
+    assert second.status_code == 201
+    second_id = second.json()["data"]["visit"]["visit_id"]
+
+    list_resp = client.get("/api/visits?limit=10&offset=0")
+    assert list_resp.status_code == 200
+    list_data = APIResponse[VisitListData].model_validate(list_resp.json()).data
+    assert list_data.total_count == 2
+    assert len(list_data.visits) == 2
+    # Newest visit appears first
+    assert list_data.visits[0].visit_id == second_id
+    assert list_data.visits[0].representative_name == "Neha Verma"
+    assert list_data.visits[0].visit_score == 45.0
+    assert list_data.visits[0].total_recommendations == 2
+
+    filtered_resp = client.get("/api/visits?representative_name=karan")
+    assert filtered_resp.status_code == 200
+    filtered_data = APIResponse[VisitListData].model_validate(filtered_resp.json()).data
+    assert filtered_data.total_count == 1
+    assert filtered_data.visits[0].representative_name == "Karan Mehta"

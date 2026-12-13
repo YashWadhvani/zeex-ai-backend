@@ -86,8 +86,8 @@ class HealthData(BaseModel):
     status: str = Field(..., examples=["healthy"])
     app_name: str
     version: str
-    stt_engine: str = Field(default="faster-whisper")
-    whisper_model: str = Field(default="base")
+    stt_engine: str = Field(default="speech_recognition")
+    stt_language: str = Field(default="en-IN")
     gemini_configured: bool
     gemini_model: str
     database_status: str
@@ -179,7 +179,7 @@ class GeminiTranscriptResponse(BaseModel):
         description="Specific reasons human review is recommended.",
     )
     stt_engine_used: str = Field(
-        default="faster-whisper",
+        default="speech_recognition:google_web_speech",
         description="STT engine used to produce the transcript.",
     )
 
@@ -449,6 +449,39 @@ class VisitAnalysisData(BaseModel):
     checklist: ChecklistEvaluationData
     coaching: CoachingData
     performance_metrics: Optional[PerformanceMetricsData] = None
+
+
+class VisitListItem(BaseModel):
+    """Lightweight visit summary item for Flutter recent-visits feeds."""
+
+    visit_id: str
+    representative_name: str
+    retailer_name: Optional[str] = None
+    retailer_type: Optional[str] = None
+    visit_date: str
+    audio_filename: str
+    audio_format: str
+    audio_duration_seconds: Optional[float] = None
+    detected_language: str
+    visit_score: float
+    earned_points: float
+    applicable_points: float
+    covered_count: int
+    incomplete_count: int
+    missed_count: int
+    not_applicable_count: int
+    total_recommendations: int
+    high_priority_count: int
+    needs_human_review: bool = False
+    is_simulated: bool = False
+    created_at: datetime
+
+
+class VisitListData(BaseModel):
+    total_count: int
+    limit: int
+    offset: int
+    visits: List[VisitListItem]
 
 
 # ---------------------------------------------------------------------------
