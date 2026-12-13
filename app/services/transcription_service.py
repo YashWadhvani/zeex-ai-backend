@@ -1,5 +1,6 @@
 """Speech-to-text service supporting local faster-whisper (default) and optional Gemini STT."""
 
+import gc
 import io
 import logging
 import math
@@ -8,6 +9,13 @@ import tempfile
 import threading
 import wave
 from typing import Any, Dict, List, Optional, Tuple
+
+# Guard ONNX Runtime / OpenMP against thread-affinity crashes in cloud containers (e.g. Render)
+os.environ.setdefault("ORT_DISABLE_CPU_AFFINITY", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
 
 from google.genai import types
 
@@ -117,16 +125,24 @@ class TranscriptionService:
                     ) from exc
 
                 logger.info(
-                    "Loading local WhisperModel(size=%s, device=%s, compute_type=%s)",
+                    "Loading local WhisperModel(size=%s, device=%s, compute_type=%s, cpu_threads=%s)",
                     key[0],
                     key[1],
                     key[2],
+                    self.settings.whisper_cpu_threads,
                 )
-                _model_cache[key] = WhisperModel(
-                    key[0],
-                    device=key[1],
-                    compute_type=key[2],
-                )
+                model_kwargs: Dict[str, Any] = {
+                    "device": key[1],
+                    "compute_type": key[2],
+                    "cpu_threads": self.settings.whisper_cpu_threads,
+                    "num_workers": 1,
+                }
+                if not os.access(os.path.expanduser("~"), os.W_OK):
+                    cache_dir = os.path.join(tempfile.gettempdir(), "zeex_whisper_cache")
+                    os.makedirs(cache_dir, exist_ok=True)
+                    model_kwargs["download_root"] = cache_dir
+
+                _model_cache[key] = WhisperModel(key[0], **model_kwargs)
             return _model_cache[key]
 
     @property
@@ -141,31 +157,54 @@ class TranscriptionService:
             return self._transcribe_with_gemini(audio)
         return self._transcribe_with_whisper(audio)
 
+    def _run_whisper_transcribe(self, model: Any, temp_path: str, *, vad_filter: bool):
+        try:
+            raw_segments, info = model.transcribe(
+                temp_path,
+                beam_size=5,
+                vad_filter=vad_filter,
+                word_timestamps=True,
+                condition_on_previous_text=False,
+            )
+        except TypeError:
+            # Backward compatibility with simple mocked WhisperModel.transcribe signatures
+            raw_segments, info = model.transcribe(
+                temp_path,
+                beam_size=5,
+                vad_filter=vad_filter,
+            )
+        # Materialize lazy generator inside retry scope so VAD/decoder errors are caught here
+        return list(raw_segments), info
+
     def _transcribe_with_whisper(self, audio: ValidatedAudio) -> TranscriptData:
-        model = self._get_whisper_model()
         suffix = f".{audio.audio_format}"
         temp_path: Optional[str] = None
 
         try:
+            model = self._get_whisper_model()
             with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
                 tmp.write(audio.content)
                 temp_path = tmp.name
 
             try:
-                raw_segments, info = model.transcribe(
+                raw_segments, info = self._run_whisper_transcribe(
+                    model,
                     temp_path,
-                    beam_size=5,
-                    vad_filter=self.settings.whisper_vad_filter,
-                    word_timestamps=True,
-                    condition_on_previous_text=False,
-                )
-            except TypeError:
-                # Backward compatibility with simple mocked WhisperModel.transcribe signatures
-                raw_segments, info = model.transcribe(
-                    temp_path,
-                    beam_size=5,
                     vad_filter=self.settings.whisper_vad_filter,
                 )
+            except Exception as vad_exc:
+                if self.settings.whisper_vad_filter and not self._is_decode_error(vad_exc):
+                    logger.warning(
+                        "Whisper transcription failed with vad_filter=True (%s); retrying with vad_filter=False.",
+                        type(vad_exc).__name__,
+                    )
+                    raw_segments, info = self._run_whisper_transcribe(
+                        model,
+                        temp_path,
+                        vad_filter=False,
+                    )
+                else:
+                    raise
 
             segments: List[TranscriptSegment] = []
             lines: List[str] = []
@@ -199,18 +238,27 @@ class TranscriptionService:
         except (AudioValidationError, AIServiceError):
             raise
         except Exception as exc:
-            msg = str(exc).lower()
-            if "invalid data" in msg or "could not open" in msg or "decode" in msg:
+            if self._is_decode_error(exc):
                 raise AudioValidationError(
                     "Audio file could not be decoded by Whisper STT. Please check the recording is not corrupted.",
                     status_code=400,
                     error_code="AUDIO_DECODE_ERROR",
                 ) from exc
             logger.exception("Local Whisper transcription failed")
+            if self.settings.stt_fallback_to_gemini and self.settings.is_gemini_configured:
+                logger.warning("Falling back to Gemini STT after Whisper failure.")
+                return self._transcribe_with_gemini(audio)
             raise AIServiceError(
                 "Local Whisper speech-to-text processing failed.",
                 status_code=500,
                 error_code="WHISPER_TRANSCRIPTION_ERROR",
+                details={
+                    "error_type": type(exc).__name__,
+                    "hint": (
+                        "On memory/CPU-constrained hosts like Render Free Tier, set STT_PROVIDER=gemini "
+                        "(or WHISPER_MODEL_SIZE=tiny and WHISPER_VAD_FILTER=false)."
+                    ),
+                },
             ) from exc
         finally:
             if temp_path and os.path.exists(temp_path):
@@ -218,6 +266,7 @@ class TranscriptionService:
                     os.remove(temp_path)
                 except OSError:
                     logger.warning("Failed to remove temporary audio file after transcription.")
+            gc.collect()
 
         detected_lang = _resolve_language_name(getattr(info, "language", None))
         raw_lang_prob = getattr(info, "language_probability", None)
@@ -289,6 +338,11 @@ class TranscriptionService:
             audio_filename=audio.filename,
             audio_format=audio.audio_format,
         )
+
+    @staticmethod
+    def _is_decode_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return any(tok in msg for tok in ("invalid data", "could not open", "decode"))
 
     @staticmethod
     def _evaluate_whisper_segment_uncertainty(

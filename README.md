@@ -102,6 +102,15 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 
 ---
 
+## Deploying to Render
+
+- **Start command:** `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
+- **Recommended Render Free Tier (512 MB RAM) env vars:**
+  - Set `STT_PROVIDER=gemini` (uses Gemini native audio with zero local Whisper RAM overhead), **or**
+  - Keep `STT_PROVIDER=whisper` with `WHISPER_MODEL_SIZE=tiny`, `WHISPER_VAD_FILTER=false`, `WHISPER_CPU_THREADS=2`, and `STT_FALLBACK_TO_GEMINI=true` so container thread/memory limits do not fail transcription.
+
+---
+
 ## Deterministic Sales Checklist Policy
 
 Configured in `app/data/checklist.json` across 10 activities:

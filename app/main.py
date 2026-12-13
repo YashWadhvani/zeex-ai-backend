@@ -1,5 +1,14 @@
 """FastAPI application entrypoint for Zeex AI - AI-Powered Sales Coach."""
 
+import os
+
+# Prevent ONNX Runtime / OpenMP thread-affinity crashes in constrained Linux containers (e.g. Render)
+os.environ.setdefault("ORT_DISABLE_CPU_AFFINITY", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone

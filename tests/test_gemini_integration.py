@@ -164,6 +164,42 @@ def test_whisper_flags_uncertain_segments_and_requests_human_review_without_alte
     assert len(result.review_reasons) >= 1
 
 
+def test_whisper_retries_without_vad_when_vad_fails() -> None:
+    calls: list[bool] = []
+
+    class VadFailingWhisperModel:
+        def transcribe(
+            self,
+            path: str,
+            beam_size: int = 5,
+            vad_filter: bool = True,
+            word_timestamps: bool = True,
+            condition_on_previous_text: bool = False,
+        ):
+            calls.append(vad_filter)
+            if vad_filter:
+                raise RuntimeError("onnxruntime pthread_setaffinity_np failed")
+            return (
+                iter([SimpleNamespace(start=0.0, end=2.0, text="Hello store.")]),
+                SimpleNamespace(language="en", language_probability=0.95, duration=2.0),
+            )
+
+    settings = Settings(whisper_vad_filter=True)
+    service = TranscriptionService(settings=settings, whisper_model=VadFailingWhisperModel())
+    wav_bytes = make_valid_wav_bytes()
+    audio = ValidatedAudio(
+        filename="render_vad.wav",
+        audio_format="wav",
+        mime_type="audio/wav",
+        size_bytes=len(wav_bytes),
+        content=wav_bytes,
+    )
+
+    result = service.transcribe(audio)
+    assert calls == [True, False]
+    assert result.segments[0].text == "Hello store."
+
+
 def test_ai_analysis_receives_whisper_transcript_and_applies_speaker_labels(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

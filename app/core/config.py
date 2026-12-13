@@ -36,10 +36,12 @@ class Settings(BaseSettings):
     gemini_output_cost_per_1m_tokens: Optional[float] = Field(default=None, ge=0.0)
 
     stt_provider: Literal["whisper", "gemini"] = Field(default="whisper")
+    stt_fallback_to_gemini: bool = Field(default=False)
     whisper_model_size: str = Field(default="base")
     whisper_device: str = Field(default="cpu")
     whisper_compute_type: str = Field(default="int8")
     whisper_vad_filter: bool = Field(default=True)
+    whisper_cpu_threads: int = Field(default=2, ge=1, le=32)
 
     database_url: str = Field(default="sqlite:///./zeex_ai.db")
 
