@@ -352,3 +352,109 @@ def test_coaching_includes_strengths_and_blocks_contradicting_missed_recommendat
     assert any(
         s.activity_id == "order_replenishment_opportunities" for s in coaching.strengths
     )
+
+
+def test_groq_whisper_segment_uncertainty_thresholds() -> None:
+    """Normal Groq Whisper quantity segments (~0.75-0.77) stay certain; low-confidence (<0.70) flags review."""
+    conf_ok, unc_ok, _ = TranscriptionService._evaluate_groq_segment_uncertainty(
+        {"avg_logprob": -0.27, "no_speech_prob": 0.05},
+        "Yeah, I think Parasip 650, I have 18 strips left.",
+    )
+    assert conf_ok is not None and conf_ok > 0.75
+    assert unc_ok is False
+
+    conf_low_qty, unc_low_qty, reason_qty = TranscriptionService._evaluate_groq_segment_uncertainty(
+        {"avg_logprob": -0.45, "no_speech_prob": 0.05},
+        "I think 25 tips left.",
+    )
+    assert conf_low_qty is not None and conf_low_qty < 0.70
+    assert unc_low_qty is True
+    assert "quantities" in (reason_qty or "").lower()
+
+    _, unc_inaudible, reason_in = TranscriptionService._evaluate_groq_segment_uncertainty(
+        {"avg_logprob": -0.20, "no_speech_prob": 0.05},
+        "[inaudible] bottles left.",
+    )
+    assert unc_inaudible is True
+    assert "[inaudible]" in (reason_in or "").lower()
+
+
+def test_mock_call_01_checklist_and_speaker_continuity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mock_Call_01 regression: greeting roles harmonize and stock/product/movement/demand/order are checked."""
+    segments = [
+        TranscriptSegment(start_timestamp="00:00", end_timestamp="00:02", text="Hi Satya, Good morning."),
+        TranscriptSegment(start_timestamp="00:02", end_timestamp="00:04", text="Hi Rajdeep, Good morning. How are you?"),
+        TranscriptSegment(start_timestamp="00:12", end_timestamp="00:16", text="Let's quickly do a checkup."),
+        TranscriptSegment(start_timestamp="00:16", end_timestamp="00:22", text="So how much Parasip 650 and Parasip 500 is there in stock right now?"),
+        TranscriptSegment(start_timestamp="00:22", end_timestamp="00:27", text="Yeah, I think Parasip 650, I have 18 strips left."),
+        TranscriptSegment(start_timestamp="00:35", end_timestamp="00:40", text="And what about this Omnispray? How many bottles of 55 ml are there?"),
+        TranscriptSegment(start_timestamp="00:40", end_timestamp="00:46", text="Omnispray 50 ml I have 6 bottles left and 35 ml 4 bottles are left."),
+        TranscriptSegment(start_timestamp="00:48", end_timestamp="00:52", text="Then better send me 10 more of 50 ml."),
+        TranscriptSegment(start_timestamp="01:01", end_timestamp="01:09", text="I will add 10 bottles of 55 ml so roughly how many pieces will you sell in a month?"),
+        TranscriptSegment(start_timestamp="01:09", end_timestamp="01:17", text="I think around 120 pieces a month I'll be selling."),
+        TranscriptSegment(start_timestamp="01:17", end_timestamp="01:18", text="We'll order that in the app."),
+        TranscriptSegment(start_timestamp="01:19", end_timestamp="01:20", text="Thank you, Satya."),
+    ]
+    transcript = TranscriptData(
+        primary_language="English",
+        speaker_identification_feasible=True,
+        timestamps_preserved=True,
+        segments=segments,
+        full_transcript="\n".join(f"[{s.start_timestamp}] {s.text}" for s in segments),
+    )
+
+    # Simulate swapped greeting speakers and missed checklist outputs from LLM
+    swapped_attributions = [
+        SegmentSpeakerAttribution(segment_index=0, speaker=SpeakerRole.RETAILER),
+        SegmentSpeakerAttribution(segment_index=1, speaker=SpeakerRole.REPRESENTATIVE),
+        SegmentSpeakerAttribution(segment_index=10, speaker=SpeakerRole.REPRESENTATIVE),
+        SegmentSpeakerAttribution(segment_index=11, speaker=SpeakerRole.RETAILER),
+    ]
+    checklist_svc = ChecklistService()
+    missed_assessments = [
+        GeminiChecklistAssessment(
+            activity_id=act["id"],
+            status=(
+                ChecklistStatus.NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE
+                if act["id"] == "objections"
+                else ChecklistStatus.MISSED
+            ),
+            internal_substatus=(
+                InternalChecklistSubstatus.NOT_APPLICABLE
+                if act["id"] == "objections"
+                else InternalChecklistSubstatus.MISSED
+            ),
+            evidence=None,
+            rationale="LLM missed it.",
+        )
+        for act in checklist_svc.activities
+    ]
+    llm_response = GeminiConversationAnalysisResponse(
+        speaker_attributions=swapped_attributions,
+        conversation_intelligence=ConversationIntelligenceData(),
+        checklist_assessments=missed_assessments,
+    )
+
+    settings = _mock_gemini_client(monkeypatch, llm_response)
+    ai_svc = AIAnalysisService(gemini_client=GeminiClientWrapper(settings=settings))
+    analysis = ai_svc.analyze_conversation(transcript, checklist_svc.activities)
+
+    attributed = ai_svc.apply_speaker_attributions(transcript, analysis.speaker_attributions)
+    assert attributed.segments[0].speaker == SpeakerRole.REPRESENTATIVE
+    assert attributed.segments[1].speaker == SpeakerRole.RETAILER
+    assert attributed.segments[11].speaker == SpeakerRole.REPRESENTATIVE
+
+    scored = checklist_svc.evaluate(analysis.checklist_assessments, visit_id="v-mock-01")
+    by_id = {item.activity_id: item for item in scored.items}
+
+    assert by_id["stock_availability"].status == ChecklistStatus.COVERED_AND_ANSWERED
+    assert by_id["product_requirements"].status == ChecklistStatus.COVERED_AND_ANSWERED
+    assert by_id["product_movement"].status == ChecklistStatus.COVERED_AND_ANSWERED
+    assert by_id["order_replenishment_opportunities"].status == ChecklistStatus.COVERED_AND_ANSWERED
+    assert by_id["current_demand"].status == ChecklistStatus.DISCUSSED_BUT_INCOMPLETE
+    assert by_id["current_demand"].points_earned == 0.5
+    assert by_id["objections"].status == ChecklistStatus.NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE
+    assert scored.summary.visit_score == 50.0
+

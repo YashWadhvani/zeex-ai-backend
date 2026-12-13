@@ -27,7 +27,7 @@ def build_conversation_analysis_prompt(
 """
 
     return f"""You are a senior retail & pharmaceutical field-sales conversation analyst.
-Analyze the visit transcript below (each segment includes segment_index, timestamps, verbatim text, and optional uncertainty flags) and produce:
+Analyze the visit transcript below (`dialogue_lines` formatted as `[segment_index] MM:SS-MM:SS | text`, plus optional `[UNCERTAIN: ...]` tags) and produce:
 (A) Speaker attributions (speaker_attributions) for each segment_index where conversational context clearly distinguishes the sales representative vs the retailer/pharmacist.
 (B) Structured conversation intelligence across all 14 business dimensions.
 (C) Evidence-backed classification for each of the 10 configurable sales checklist activities.{coaching_section}
@@ -35,37 +35,45 @@ Analyze the visit transcript below (each segment includes segment_index, timesta
 STRICT ACCURACY & EPISTEMIC RULES:
 1. Base every finding strictly on the provided transcript. Do NOT invent or silently rewrite words, product names, quantities, brands, timestamps, or commitments.
 2. UNCERTAIN SEGMENTS & QUANTITIES:
-   - Segments marked `is_uncertain=true` have low STT confidence or unclear speech.
-   - NEVER present uncertain product names or numerical quantities from `is_uncertain=true` segments as verified facts.
+   - Segments tagged `[UNCERTAIN: ...]` have low STT confidence or unclear speech.
+   - NEVER present uncertain product names or numerical quantities from `[UNCERTAIN: ...]` segments as verified facts.
    - If you extract an insight touching an uncertain segment, you MUST set `information_type="inferred"` and state the uncertainty in `confidence_note` (e.g. "Extracted from low-confidence transcript segment; verify quantity/product in audio").
-3. Speaker attribution rules:
-   - Assign "representative" ONLY when the segment text clearly reflects the field sales rep (e.g., greeting, pitching products/schemes, proposing restock deliveries, asking stock/order questions).
-   - Assign "retailer" ONLY when the segment text clearly reflects the store owner/pharmacist/buyer (e.g., sharing counter demand, shelf stock, margins, objections, accepting/requesting orders).
-   - If speaker identity is ambiguous for a segment, assign "unknown". NEVER guess speaker identity without evidence.
+   - Unflagged segments have acceptable STT confidence and SHOULD be used directly for checklist evaluation and intelligence extraction.
+3. Speaker attribution & addressee continuity rules:
+   - Assign "representative" when the segment reflects the field sales rep (greeting by retailer name, mentioning store route/schedule, initiating stock checkups, asking SKU/volume questions, confirming app order entry, closing thanks to the retailer).
+   - Assign "retailer" when the segment reflects the store owner/pharmacist/buyer (greeting by rep name, reporting on-hand shelf stock, stating monthly units sold, requesting stock/urgent delivery, thanking the rep by name).
+   - Maintain ADDRESSEE CONTINUITY: whoever addresses Name A at open ("Hi <NameA>") and close ("Thank you, <NameA>") is the SAME speaker; determine whether <NameA> is the retailer or rep from who runs the checkup vs reports stock/places requests.
+   - If speaker identity is genuinely ambiguous (e.g. bare "Okay" or "Thank you"), assign "unknown".
 4. Explicitly distinguish between:
    - "explicitly_stated": directly stated in a non-uncertain transcript segment with a verbatim quote anchored to transcript text/timestamp.
    - "inferred": a cautious analytical inference drawn from explicit cues or uncertain segments (must cite the cue in evidence and explain why in confidence_note).
 5. If a topic or category has no evidence in the transcript, return an empty list — NEVER fabricate entries.
 6. SPECIFIC INTELLIGENCE EXTRACTION RULES:
-   - `order_replenishment_opportunities` & `commitments`: Any proposal to send/supply stock (e.g., sending boxes, packs, or gram/ml variants such as "two boxes of 30g") AND any delivery/dispatch commitment (e.g., "tomorrow morning") MUST be extracted in `order_replenishment_opportunities` and `commitments`.
+   - `stock_availability`: Extract every SKU stock check and reported on-hand quantity (strips, bottles, boxes, pack sizes).
+   - `product_requirements`: Extract every product/pack size requirement, shortage, or delivery urgency requested by the retailer or probed across SKUs (e.g. 55 ml vs 35 ml, 500 vs 650, pain spray needed this week).
+   - `order_replenishment_opportunities` & `commitments`: Any proposal or agreement to send/supply/order stock (e.g., "send me 10 more of 50 ml", "add 10 bottles", "send two boxes of 30g", "order that in the app") AND any delivery/dispatch timeline (e.g., "tomorrow morning", "this week") MUST be extracted in `order_replenishment_opportunities` and `commitments`.
    - `current_demand` vs `product_movement`:
-     * `current_demand` = customer/patient demand, prescription velocity, or seasonal pull.
-     * `product_movement` = actual sell-through rate, monthly unit sales, fast/slow-moving SKUs, or repeat orders.
-     * Do NOT treat monthly sell-through sales alone as `current_demand`.
-7. STRICT CHECKLIST CLASSIFICATION RULES (evaluate ALL 10 by exact activity_id):
+     * `current_demand` = customer/patient demand, prescription velocity, seasonal pull, or monthly sales demand outlook.
+     * `product_movement` = actual sell-through rate, monthly unit sales (e.g. "120 pieces a month"), fast/slow-moving SKUs, or repeat orders.
+7. STRICT CHECKLIST CLASSIFICATION RULES (evaluate ALL 10 by exact activity_id using EVERY relevant line of dialogue):
    Set `status` to EXACTLY one of:
-   - "COVERED_AND_ANSWERED": The representative actively inquired about, explored, or addressed this activity AND obtained a clear, actionable answer or concrete commitment.
-     * For `order_replenishment_opportunities`: an explicit proposal to send specific quantities (e.g. two boxes of 30g) with a delivery commitment (e.g. tomorrow morning) IS COVERED_AND_ANSWERED (or DISCUSSED_BUT_INCOMPLETE if proposed with no confirmation/next step).
-     * For `promotional_schemes`: ONLY mark COVERED_AND_ANSWERED if the representative actually communicated/explained a specific active scheme or offer. Merely asking whether a scheme exists ("Is there any scheme?") without communicating an actual scheme is DISCUSSED_BUT_INCOMPLETE (or MISSED), NEVER COVERED_AND_ANSWERED.
-   - "DISCUSSED_BUT_INCOMPLETE": Touched on superficially, raised solely by the retailer without rep probing, asked without an answer/scheme communicated, or left unresolved.
-   - "MISSED": An expected sales activity that was omitted / not discussed during an otherwise intelligible call. Do NOT classify an omitted expected activity as NOT_APPLICABLE merely because it was not discussed.
+   - "COVERED_AND_ANSWERED": The activity was actively asked/explored/confirmed and yielded a clear answer, product/pack detail, count, or concrete commitment.
+     * `stock_availability`: asking which SKUs are in stock / how many units remain and receiving stock counts IS COVERED_AND_ANSWERED.
+     * `product_requirements`: checking multiple products/pack sizes/strengths and capturing needed SKUs/sizes/urgency IS COVERED_AND_ANSWERED.
+     * `product_movement`: asking sell-through rate / how many units sell per month and receiving a number IS COVERED_AND_ANSWERED.
+     * `current_demand`: COVERED_AND_ANSWERED when patient/customer/prescription/seasonal demand drivers are explored and answered; if only monthly unit sales count was asked/answered without patient/seasonal demand drivers, classify as DISCUSSED_BUT_INCOMPLETE (never MISSED!).
+     * `business_performance`: COVERED_AND_ANSWERED when overall store performance, footfall, revenue, or overall category sales trends are asked and answered; if only single-SKU monthly volume was discussed without overall business health, classify as DISCUSSED_BUT_INCOMPLETE or MISSED accordingly.
+     * `order_replenishment_opportunities`: an explicit restock quantity proposal/capture with a confirmation or delivery timeline (e.g. two boxes of 30g tomorrow morning, or adding 10 bottles in the app) IS COVERED_AND_ANSWERED (or DISCUSSED_BUT_INCOMPLETE if proposed without confirmation).
+     * `promotional_schemes`: ONLY mark COVERED_AND_ANSWERED if the representative actually communicated/explained a specific active scheme or offer. Merely asking whether a scheme exists without communicating an actual scheme is DISCUSSED_BUT_INCOMPLETE (or MISSED), NEVER COVERED_AND_ANSWERED.
+   - "DISCUSSED_BUT_INCOMPLETE": Touched on partially or indirectly (e.g. unit volume asked without customer demand drivers; scheme asked about without communicating an offer; retailer raised a need without full rep follow-up).
+   - "MISSED": An expected sales activity that was genuinely omitted / not discussed during an otherwise intelligible call. NEVER mark an activity MISSED if the transcript contains a question or discussion on it; conversely, NEVER mark an omitted expected activity as NOT_APPLICABLE merely because it was not discussed.
    - "NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE": Use ONLY when:
      * (`internal_substatus="NOT_APPLICABLE"`): the activity genuinely does not apply to this visit (e.g., `objections` when the retailer raised no objections or barriers), OR
      * (`internal_substatus="INSUFFICIENT_EVIDENCE"`): the recording is cut off, `[inaudible]`, or too acoustically uncertain to verify whether the activity occurred.
    Always populate `internal_substatus` with one of: "COVERED_AND_ANSWERED", "DISCUSSED_BUT_INCOMPLETE", "MISSED", "NOT_APPLICABLE", "INSUFFICIENT_EVIDENCE".
 8. EVIDENCE & NO-DUPLICATION RULES:
-   - Provide a direct supporting transcript quote (with timestamp) for EVERY COVERED_AND_ANSWERED or DISCUSSED_BUT_INCOMPLETE classification.
-   - Do NOT reuse the identical quote to justify both `current_demand` and `product_movement` or multiple unrelated activities.
+   - Provide a direct supporting transcript quote (with `[MM:SS]` timestamp) for EVERY COVERED_AND_ANSWERED or DISCUSSED_BUT_INCOMPLETE classification.
+   - Prefer distinct supporting quotes across different activities when separate turns exist (for example, cite the question line for `current_demand` vs the sell-through figure line for `product_movement`).
    - Set `evidence` to null when the item is MISSED or no direct supporting quote exists. NEVER fabricate evidence.
 9. Do NOT calculate, output, or rely on any numeric visit score from the LLM; the backend computes all scores locally using deterministic Python rules.
 

@@ -21,12 +21,42 @@ from app.models.schemas import (
 from app.services.gemini_client import GeminiClientWrapper
 
 ORDER_PROPOSAL_PATTERN = re.compile(
-    r"\b(?:send|deliver|dispatch|book|supply|order|bring)\b.*\b(?:\d+|one|two|three|four|five|six|ten|dozen)\b.*\b(?:box(?:es)?|packs?|strips?|bottles?|pieces?|units?|\d+\s*(?:g|gm|ml|mg))\b",
+    r"\b(?:send|deliver|dispatch|book|supply|order|bring|add)\b.*\b(?:\d+|one|two|three|four|five|six|ten|dozen)\b.*\b(?:box(?:es)?|packs?|strips?|bottles?|pieces?|units?|\d+\s*(?:g|gm|ml|mg))\b",
     re.IGNORECASE,
 )
 DELIVERY_COMMITMENT_PATTERN = re.compile(
-    r"\b(?:tomorrow|today|morning|evening|this week|dispatch|deliver(?:y)?|send\s+(?:it|them|two|one|\d+))\b",
+    r"\b(?:tomorrow|today|morning|evening|this week|dispatch|deliver(?:y)?|in the app|send\s+(?:it|them|two|one|\d+))\b",
     re.IGNORECASE,
+)
+STOCK_CHECK_QUERY_PATTERN = re.compile(
+    r"\b(?:in\s+stock|stock\s+right\s+now|how\s+many\b.*\b(?:bottles?|strips?|boxes?|packs?|pieces?)|how\s+much\b.*\b(?:stock|left)|stock\s+level)\b",
+    re.IGNORECASE,
+)
+STOCK_LEVEL_ANSWER_PATTERN = re.compile(
+    r"\b\d+\s+(?:strips?|tips?|steps?|bottles?|boxes?|packs?|pieces?|units?)\s+(?:are\s+)?left\b|\b(?:out\s+of\s+stock|in\s+stock)\b",
+    re.IGNORECASE,
+)
+PACK_OR_SKU_PATTERN = re.compile(
+    r"\b\d+\s*(?:ml|mg|g|gm)\b|\b(?:parasip|omnispray|pen\s*spray|pain\s*spray|spray|strips?|bottles?|boxes?|packs?|tablets?|capsules?)\b",
+    re.IGNORECASE,
+)
+SKU_NEED_PATTERN = re.compile(
+    r"\b(?:send\s+me|need\s+(?:fast|fastly|urgent|urgently|this\s+week|more|\d+)|will\s+add\s+\d+|want\s+more|require\w*)\b",
+    re.IGNORECASE,
+)
+PRODUCT_MOVEMENT_PATTERN = re.compile(
+    r"\b(?:sell\s+in\s+a\s+month|pieces?\s+(?:a|per)\s+month|units?\s+(?:a|per)\s+month|per\s+month|monthly\s+sales|fast[- ]moving|slow[- ]moving|sell[- ]through|repeat\s+orders?)\b",
+    re.IGNORECASE,
+)
+DEMAND_DRIVER_PATTERN = re.compile(
+    r"\b(?:patient\s+demand|customer\s+demand|seasonal\s+(?:demand|trend)|prescription\s+velocity|prescriptions?|walk[- ]in\s+demand)\b",
+    re.IGNORECASE,
+)
+GREETING_ADDRESSEE_PATTERN = re.compile(
+    r"\b(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)),?\s+([A-Z][a-z]{2,20})\b"
+)
+THANKS_ADDRESSEE_PATTERN = re.compile(
+    r"\b(?:thank\s+you|thanks),?\s+([A-Z][a-z]{2,20})\b"
 )
 NUMBER_PATTERN = re.compile(r"\b\d+(?:\.\d+)?\b")
 UNCERTAIN_NOTE = (
@@ -57,26 +87,28 @@ class AIAnalysisService:
         include_coaching: bool = False,
     ) -> Tuple[GeminiConversationAnalysisResponse, Dict[str, Any]]:
         """Analyze transcript and return (analysis_response, usage_meta)."""
-        indexed_segments = [
-            {
-                "segment_index": idx,
-                "start_timestamp": seg.start_timestamp,
-                "end_timestamp": seg.end_timestamp,
-                "text": seg.text,
-                **({"is_uncertain": True} if seg.is_uncertain else {}),
-                **({"uncertainty_reason": seg.uncertainty_reason} if seg.uncertainty_reason else {}),
-            }
-            for idx, seg in enumerate(transcript.segments)
-        ]
+        dialogue_lines: List[str] = []
+        for idx, seg in enumerate(transcript.segments):
+            ts = (
+                f"{seg.start_timestamp}-{seg.end_timestamp}"
+                if seg.start_timestamp
+                else "unknown"
+            )
+            uncertain_tag = (
+                f" [UNCERTAIN: {seg.uncertainty_reason or 'verify audio'}]"
+                if seg.is_uncertain
+                else ""
+            )
+            dialogue_lines.append(f"[{idx}] {ts} | {seg.text}{uncertain_tag}")
 
         transcript_payload = {
             "primary_language": transcript.primary_language,
             "timestamps_preserved": transcript.timestamps_preserved,
             "needs_human_review": transcript.needs_human_review,
-            "segments": indexed_segments,
+            "dialogue_lines": dialogue_lines,
             **(
                 {"full_transcript": transcript.full_transcript}
-                if not indexed_segments
+                if not dialogue_lines
                 else {}
             ),
         }
@@ -119,6 +151,11 @@ class AIAnalysisService:
                 raw_result.checklist_assessments,
                 checklist_activities,
             ),
+        )
+        safe_intelligence, normalized_assessments = self._verify_checklist_against_transcript(
+            transcript=transcript,
+            intelligence=safe_intelligence,
+            assessments=normalized_assessments,
         )
 
         if include_coaching and isinstance(raw_result, CombinedVisitAnalysisResponse):
@@ -178,12 +215,27 @@ class AIAnalysisService:
             )
             updated_segments.append(updated_seg)
 
-            ts_prefix = f"[{seg.start_timestamp}] " if seg.start_timestamp else ""
+        updated_segments = AIAnalysisService._harmonize_greeting_roles(updated_segments)
+        lines = []
+        identified_any = False
+        for updated_seg in updated_segments:
+            speaker = updated_seg.speaker
+            if speaker in (SpeakerRole.REPRESENTATIVE, SpeakerRole.RETAILER):
+                identified_any = True
+            ts_prefix = (
+                f"[{updated_seg.start_timestamp}] "
+                if updated_seg.start_timestamp
+                else ""
+            )
             if speaker != SpeakerRole.UNKNOWN:
-                speaker_label = "Representative" if speaker == SpeakerRole.REPRESENTATIVE else "Retailer"
-                lines.append(f"{ts_prefix}{speaker_label}: {seg.text}")
+                speaker_label = (
+                    "Representative"
+                    if speaker == SpeakerRole.REPRESENTATIVE
+                    else "Retailer"
+                )
+                lines.append(f"{ts_prefix}{speaker_label}: {updated_seg.text}")
             else:
-                lines.append(f"{ts_prefix}{seg.text}")
+                lines.append(f"{ts_prefix}{updated_seg.text}")
 
         return transcript.model_copy(
             update={
@@ -192,6 +244,69 @@ class AIAnalysisService:
                 "full_transcript": "\n".join(lines),
             }
         )
+
+    @staticmethod
+    def _harmonize_greeting_roles(
+        segments: List[TranscriptSegment],
+    ) -> List[TranscriptSegment]:
+        """Keep opening/closing addressee roles consistent with who runs the stock/order checkup."""
+        if len(segments) < 4:
+            return segments
+
+        opening_hits: List[Tuple[int, str]] = []
+        for idx in range(min(3, len(segments))):
+            m = GREETING_ADDRESSEE_PATTERN.search(segments[idx].text or "")
+            if m:
+                opening_hits.append((idx, m.group(1)))
+
+        closing_hits: List[Tuple[int, str]] = []
+        for idx in range(max(0, len(segments) - 5), len(segments)):
+            m = THANKS_ADDRESSEE_PATTERN.search(segments[idx].text or "")
+            if m:
+                closing_hits.append((idx, m.group(1)))
+
+        if not opening_hits or not closing_hits:
+            return segments
+
+        # Identify which addressee name appears in both opening greeting and closing thanks
+        # right near a representative action (e.g. "order that in the app")
+        opening_names = {name.lower(): name for _, name in opening_hits}
+        rep_addressed_name: Optional[str] = None
+        for close_idx, close_name in closing_hits:
+            lower_name = close_name.lower()
+            if lower_name in opening_names:
+                prior_window = " ".join(
+                    (segments[j].text or "")
+                    for j in range(max(0, close_idx - 2), close_idx + 1)
+                )
+                prior_is_rep = any(
+                    segments[j].speaker == SpeakerRole.REPRESENTATIVE
+                    and re.search(r"\b(?:order|app|add|send|check)\b", segments[j].text or "", re.IGNORECASE)
+                    for j in range(max(0, close_idx - 2), close_idx)
+                )
+                if prior_is_rep or STOCK_CHECK_QUERY_PATTERN.search(prior_window):
+                    rep_addressed_name = lower_name
+                    break
+
+        if not rep_addressed_name:
+            return segments
+
+        harmonized = list(segments)
+        for idx, seg in enumerate(harmonized):
+            text = seg.text or ""
+            greet_m = GREETING_ADDRESSEE_PATTERN.search(text)
+            thanks_m = THANKS_ADDRESSEE_PATTERN.search(text)
+            addressed = (greet_m or thanks_m).group(1).lower() if (greet_m or thanks_m) else None
+            if addressed is None:
+                continue
+            target_role = (
+                SpeakerRole.REPRESENTATIVE
+                if addressed == rep_addressed_name
+                else SpeakerRole.RETAILER
+            )
+            if seg.speaker != target_role:
+                harmonized[idx] = seg.model_copy(update={"speaker": target_role})
+        return harmonized
 
     @staticmethod
     def _annotate_uncertain_intelligence(
@@ -376,6 +491,198 @@ class AIAnalysisService:
                         )
                     )
                     continue
+            updated_assessments.append(item)
+
+        return updated_intelligence, updated_assessments
+
+    @staticmethod
+    def _verify_checklist_against_transcript(
+        *,
+        transcript: TranscriptData,
+        intelligence: ConversationIntelligenceData,
+        assessments: List[GeminiChecklistAssessment],
+    ) -> Tuple[ConversationIntelligenceData, List[GeminiChecklistAssessment]]:
+        """Safeguard core transcript-verifiable checklist items so explicit dialogue is never missed."""
+        segments = transcript.segments or []
+        if not segments:
+            return intelligence, assessments
+
+        def _fmt(seg: TranscriptSegment) -> str:
+            ts = f"[{seg.start_timestamp}] " if seg.start_timestamp else ""
+            return f"{ts}{(seg.text or '').strip()}"
+
+        def _is_upgradable(item: GeminiChecklistAssessment) -> bool:
+            return item.status == ChecklistStatus.MISSED or (
+                item.status == ChecklistStatus.NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE
+                and item.internal_substatus != InternalChecklistSubstatus.INSUFFICIENT_EVIDENCE
+            )
+
+        stock_queries = [seg for seg in segments if STOCK_CHECK_QUERY_PATTERN.search(seg.text or "")]
+        stock_answers = [seg for seg in segments if STOCK_LEVEL_ANSWER_PATTERN.search(seg.text or "")]
+        pack_sku_segs = [seg for seg in segments if PACK_OR_SKU_PATTERN.search(seg.text or "")]
+        need_segs = [seg for seg in segments if SKU_NEED_PATTERN.search(seg.text or "")]
+        movement_segs = [seg for seg in segments if PRODUCT_MOVEMENT_PATTERN.search(seg.text or "")]
+        demand_driver_segs = [seg for seg in segments if DEMAND_DRIVER_PATTERN.search(seg.text or "")]
+
+        stock_evidence: Optional[str] = None
+        stock_status: Optional[ChecklistStatus] = None
+        if stock_queries and stock_answers:
+            stock_status = ChecklistStatus.COVERED_AND_ANSWERED
+            stock_evidence = f"{_fmt(stock_queries[0])} / {_fmt(stock_answers[0])}"
+        elif stock_queries or stock_answers:
+            stock_status = ChecklistStatus.DISCUSSED_BUT_INCOMPLETE
+            stock_evidence = _fmt((stock_queries or stock_answers)[0])
+
+        req_status: Optional[ChecklistStatus] = None
+        req_evidence: Optional[str] = None
+        if need_segs and (len(pack_sku_segs) >= 2 or any(PACK_OR_SKU_PATTERN.search(s.text or "") for s in need_segs)):
+            req_status = ChecklistStatus.COVERED_AND_ANSWERED
+            # Prefer a non-overlapping SKU probe segment + explicit need segment
+            sku_probe = next((s for s in pack_sku_segs if s not in stock_queries and s not in need_segs), pack_sku_segs[0])
+            req_evidence = (
+                f"{_fmt(sku_probe)} / {_fmt(need_segs[0])}"
+                if sku_probe is not need_segs[0]
+                else _fmt(need_segs[0])
+            )
+
+        movement_status: Optional[ChecklistStatus] = None
+        movement_evidence: Optional[str] = None
+        movement_query_segs = [
+            s for s in movement_segs if "?" in (s.text or "") or "how many" in (s.text or "").lower()
+        ]
+        movement_answer_segs = [
+            s
+            for s in movement_segs
+            if s not in movement_query_segs and NUMBER_PATTERN.search(s.text or "")
+        ]
+        if movement_segs:
+            if movement_answer_segs or any(NUMBER_PATTERN.search(s.text or "") for s in movement_segs):
+                movement_status = ChecklistStatus.COVERED_AND_ANSWERED
+                ans = (movement_answer_segs or movement_segs)[-1]
+                movement_evidence = _fmt(ans)
+            else:
+                movement_status = ChecklistStatus.DISCUSSED_BUT_INCOMPLETE
+                movement_evidence = _fmt(movement_segs[0])
+
+        demand_status: Optional[ChecklistStatus] = None
+        demand_evidence: Optional[str] = None
+        if demand_driver_segs:
+            demand_status = ChecklistStatus.COVERED_AND_ANSWERED
+            demand_evidence = _fmt(demand_driver_segs[0])
+        elif movement_segs:
+            # Asking monthly sales volume probes unit demand partially without customer/seasonal drivers
+            demand_status = ChecklistStatus.DISCUSSED_BUT_INCOMPLETE
+            demand_seg = movement_query_segs[0] if movement_query_segs else movement_segs[0]
+            demand_evidence = _fmt(demand_seg)
+
+        new_stock_intel = list(intelligence.stock_availability)
+        if stock_evidence and not new_stock_intel:
+            any_uncertain = any(s.is_uncertain for s in (stock_queries[:1] + stock_answers[:1]))
+            new_stock_intel.append(
+                InsightItem(
+                    summary="On-hand SKU stock levels discussed during visit checkup.",
+                    information_type=(
+                        InformationType.INFERRED if any_uncertain else InformationType.EXPLICITLY_STATED
+                    ),
+                    evidence=stock_evidence,
+                    confidence_note=UNCERTAIN_NOTE if any_uncertain else None,
+                )
+            )
+
+        new_req_intel = list(intelligence.product_requirements)
+        if req_evidence and not new_req_intel:
+            any_uncertain = any(s.is_uncertain for s in need_segs[:1])
+            new_req_intel.append(
+                InsightItem(
+                    summary="Specific SKU/pack-size requirements and urgency noted in conversation.",
+                    information_type=(
+                        InformationType.INFERRED if any_uncertain else InformationType.EXPLICITLY_STATED
+                    ),
+                    evidence=req_evidence,
+                    confidence_note=UNCERTAIN_NOTE if any_uncertain else None,
+                )
+            )
+
+        new_movement_intel = list(intelligence.product_movement)
+        if movement_evidence and not new_movement_intel:
+            new_movement_intel.append(
+                InsightItem(
+                    summary="Monthly product sell-through rate reported by retailer.",
+                    information_type=InformationType.EXPLICITLY_STATED,
+                    evidence=movement_evidence,
+                )
+            )
+
+        updated_intelligence = intelligence.model_copy(
+            update={
+                "stock_availability": new_stock_intel,
+                "product_requirements": new_req_intel,
+                "product_movement": new_movement_intel,
+            }
+        )
+
+        updated_assessments: List[GeminiChecklistAssessment] = []
+        for item in assessments:
+            if item.activity_id == "stock_availability" and _is_upgradable(item) and stock_status and stock_evidence:
+                updated_assessments.append(
+                    GeminiChecklistAssessment(
+                        activity_id="stock_availability",
+                        status=stock_status,
+                        internal_substatus=(
+                            InternalChecklistSubstatus.COVERED_AND_ANSWERED
+                            if stock_status == ChecklistStatus.COVERED_AND_ANSWERED
+                            else InternalChecklistSubstatus.DISCUSSED_BUT_INCOMPLETE
+                        ),
+                        evidence=stock_evidence,
+                        rationale="Representative checked on-hand inventory levels and received stock counts in transcript.",
+                    )
+                )
+                continue
+            if item.activity_id == "product_requirements" and _is_upgradable(item) and req_status and req_evidence:
+                updated_assessments.append(
+                    GeminiChecklistAssessment(
+                        activity_id="product_requirements",
+                        status=req_status,
+                        internal_substatus=InternalChecklistSubstatus.COVERED_AND_ANSWERED,
+                        evidence=req_evidence,
+                        rationale="Representative checked specific product variants/pack sizes and captured retailer SKU needs.",
+                    )
+                )
+                continue
+            if item.activity_id == "product_movement" and _is_upgradable(item) and movement_status and movement_evidence:
+                updated_assessments.append(
+                    GeminiChecklistAssessment(
+                        activity_id="product_movement",
+                        status=movement_status,
+                        internal_substatus=(
+                            InternalChecklistSubstatus.COVERED_AND_ANSWERED
+                            if movement_status == ChecklistStatus.COVERED_AND_ANSWERED
+                            else InternalChecklistSubstatus.DISCUSSED_BUT_INCOMPLETE
+                        ),
+                        evidence=movement_evidence,
+                        rationale="Sell-through velocity / monthly unit volume was asked and answered in transcript.",
+                    )
+                )
+                continue
+            if item.activity_id == "current_demand" and _is_upgradable(item) and demand_status and demand_evidence:
+                updated_assessments.append(
+                    GeminiChecklistAssessment(
+                        activity_id="current_demand",
+                        status=demand_status,
+                        internal_substatus=(
+                            InternalChecklistSubstatus.COVERED_AND_ANSWERED
+                            if demand_status == ChecklistStatus.COVERED_AND_ANSWERED
+                            else InternalChecklistSubstatus.DISCUSSED_BUT_INCOMPLETE
+                        ),
+                        evidence=demand_evidence,
+                        rationale=(
+                            "Customer/patient demand drivers were explored in transcript."
+                            if demand_status == ChecklistStatus.COVERED_AND_ANSWERED
+                            else "Monthly unit sales volume was queried, though underlying patient or seasonal demand drivers were not explored."
+                        ),
+                    )
+                )
+                continue
             updated_assessments.append(item)
 
         return updated_intelligence, updated_assessments

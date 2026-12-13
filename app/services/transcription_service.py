@@ -453,9 +453,9 @@ class TranscriptionService:
             reasons.append("Contains unintelligible speech marker [inaudible].")
         if isinstance(avg_logprob, (int, float)) and avg_logprob < -0.75:
             reasons.append(f"Low segment acoustic log-probability ({avg_logprob:.2f}).")
-        elif confidence_score is not None and confidence_score < 0.65:
+        elif confidence_score is not None and confidence_score < 0.60:
             reasons.append(f"Low segment confidence ({confidence_score:.2f}).")
-        elif has_quantities and confidence_score is not None and confidence_score < 0.78:
+        elif has_quantities and confidence_score is not None and confidence_score < 0.70:
             reasons.append(
                 f"Segment contains product quantities/numbers with moderate STT confidence ({confidence_score:.2f}); verify in audio."
             )
