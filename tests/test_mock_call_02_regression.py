@@ -458,3 +458,134 @@ def test_mock_call_01_checklist_and_speaker_continuity(
     assert by_id["objections"].status == ChecklistStatus.NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE
     assert scored.summary.visit_score == 50.0
 
+
+def test_groq_json_normalization_handles_checklist_aliases() -> None:
+    """Groq JSON validator lifts aliased keys, human names, and shorthand statuses cleanly."""
+    import json
+
+    raw = json.dumps(
+        {
+            "speaker_attributions": [{"index": 0, "role": "representative"}],
+            "conversation_intelligence": {},
+            "checklist": [
+                {
+                    "name": "Stock availability",
+                    "status": "COVERED",
+                    "evidence": "[00:22] 18 strips left",
+                    "rationale": "Stock checked.",
+                },
+                {
+                    "id": "Objections",
+                    "status": "NOT_APPLICABLE",
+                    "rationale": "None raised.",
+                },
+            ],
+        }
+    )
+    parsed = GeminiClientWrapper._validate_groq_json(raw, GeminiConversationAnalysisResponse)
+    assert len(parsed.checklist_assessments) == 2
+    assert parsed.checklist_assessments[0].status == ChecklistStatus.COVERED_AND_ANSWERED
+    assert parsed.checklist_assessments[1].status == ChecklistStatus.NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE
+    assert parsed.checklist_assessments[1].internal_substatus == InternalChecklistSubstatus.NOT_APPLICABLE
+    assert parsed.speaker_attributions[0].segment_index == 0
+    assert parsed.speaker_attributions[0].speaker == SpeakerRole.REPRESENTATIVE
+
+
+def test_checklist_never_collapses_to_all_na_on_clear_transcript(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even if LLM marks every item INSUFFICIENT_EVIDENCE or uses human names, clear transcripts stay accurate."""
+    segments = [
+        TranscriptSegment(start_timestamp="00:16", end_timestamp="00:22", text="So how much Parasip 650 and Parasip 500 is there in stock right now?"),
+        TranscriptSegment(start_timestamp="00:22", end_timestamp="00:27", text="Yeah, I think Parasip 650, I have 18 strips left."),
+        TranscriptSegment(start_timestamp="00:48", end_timestamp="00:52", text="Then better send me 10 more of 50 ml."),
+        TranscriptSegment(start_timestamp="01:01", end_timestamp="01:09", text="I will add 10 bottles of 55 ml so roughly how many pieces will you sell in"),
+        TranscriptSegment(start_timestamp="01:09", end_timestamp="01:17", text="a month I think around 120 pieces a month I'll be selling."),
+        TranscriptSegment(start_timestamp="01:17", end_timestamp="01:18", text="We'll order that in the app."),
+    ]
+    transcript = TranscriptData(
+        primary_language="English",
+        speaker_identification_feasible=True,
+        timestamps_preserved=True,
+        segments=segments,
+        full_transcript="\n".join(f"[{s.start_timestamp}] {s.text}" for s in segments),
+    )
+
+    checklist_svc = ChecklistService()
+    all_na_assessments = [
+        GeminiChecklistAssessment(
+            activity_id=act["name"],  # human-readable name instead of canonical snake_case ID
+            status=ChecklistStatus.NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE,
+            internal_substatus=InternalChecklistSubstatus.INSUFFICIENT_EVIDENCE,
+            evidence=None,
+            rationale="NA",
+        )
+        for act in checklist_svc.activities
+    ]
+    llm_response = GeminiConversationAnalysisResponse(
+        speaker_attributions=[],
+        conversation_intelligence=ConversationIntelligenceData(),
+        checklist_assessments=all_na_assessments,
+    )
+
+    settings = _mock_gemini_client(monkeypatch, llm_response)
+    ai_svc = AIAnalysisService(gemini_client=GeminiClientWrapper(settings=settings))
+    analysis = ai_svc.analyze_conversation(transcript, checklist_svc.activities)
+    scored = checklist_svc.evaluate(analysis.checklist_assessments, visit_id="v-no-all-na")
+    by_id = {item.activity_id: item for item in scored.items}
+
+    assert by_id["stock_availability"].status == ChecklistStatus.COVERED_AND_ANSWERED
+    assert by_id["product_requirements"].status == ChecklistStatus.COVERED_AND_ANSWERED
+    assert by_id["product_movement"].status == ChecklistStatus.COVERED_AND_ANSWERED
+    assert by_id["order_replenishment_opportunities"].status == ChecklistStatus.COVERED_AND_ANSWERED
+    assert by_id["current_demand"].status == ChecklistStatus.DISCUSSED_BUT_INCOMPLETE
+    assert by_id["competitor_activity"].status == ChecklistStatus.MISSED
+    assert by_id["objections"].status == ChecklistStatus.NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE
+    assert scored.summary.visit_score == 50.0
+
+
+def test_gemini_provider_falls_back_to_groq_on_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When LLM_PROVIDER='gemini' and Groq is configured, Gemini errors fall back to Groq."""
+    from app.core.exceptions import AIServiceError
+
+    settings = Settings(
+        llm_provider="gemini",
+        gemini_api_key="fake-gemini-key",
+        groq_api_key="fake-groq-key",
+        groq_llm_model="llama-3.3-70b-versatile",
+    )
+    wrapper = GeminiClientWrapper(settings=settings)
+
+    def _fail_gemini(**kwargs):
+        raise AIServiceError("Simulated 503 outage", status_code=502, error_code="GEMINI_API_ERROR")
+
+    expected_resp = GeminiConversationAnalysisResponse(
+        speaker_attributions=[],
+        conversation_intelligence=ConversationIntelligenceData(),
+        checklist_assessments=[
+            GeminiChecklistAssessment(
+                activity_id="stock_availability",
+                status=ChecklistStatus.COVERED_AND_ANSWERED,
+                evidence="[00:20] In stock",
+                rationale="Stock checked.",
+            )
+        ],
+    )
+    monkeypatch.setattr(wrapper, "_generate_with_gemini", _fail_gemini)
+    monkeypatch.setattr(
+        wrapper,
+        "_generate_with_groq",
+        lambda **kwargs: (expected_resp, {"model_name": "groq:llama-3.3-70b-versatile"}),
+    )
+
+    result, meta = wrapper.generate_structured_with_meta(
+        contents="prompt",
+        response_schema=GeminiConversationAnalysisResponse,
+    )
+    assert meta["model_name"].startswith("groq:")
+    assert result.checklist_assessments[0].activity_id == "stock_availability"
+
+
+

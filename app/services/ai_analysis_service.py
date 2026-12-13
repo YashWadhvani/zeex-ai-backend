@@ -45,11 +45,15 @@ SKU_NEED_PATTERN = re.compile(
     re.IGNORECASE,
 )
 PRODUCT_MOVEMENT_PATTERN = re.compile(
-    r"\b(?:sell\s+in\s+a\s+month|pieces?\s+(?:a|per)\s+month|units?\s+(?:a|per)\s+month|per\s+month|monthly\s+sales|fast[- ]moving|slow[- ]moving|sell[- ]through|repeat\s+orders?)\b",
+    r"\b(?:sell\s+in\s+a\s+month|how\s+many\s+(?:pieces|units|boxes|strips|bottles)\s+(?:will\s+you\s+)?sell|pieces?\s+(?:a|per)\s+month|units?\s+(?:a|per)\s+month|per\s+month|monthly\s+sales|fast[- ]moving|slow[- ]moving|sell[- ]through|repeat\s+orders?)\b",
     re.IGNORECASE,
 )
 DEMAND_DRIVER_PATTERN = re.compile(
     r"\b(?:patient\s+demand|customer\s+demand|seasonal\s+(?:demand|trend)|prescription\s+velocity|prescriptions?|walk[- ]in\s+demand)\b",
+    re.IGNORECASE,
+)
+OBJECTION_CUE_PATTERN = re.compile(
+    r"\b(?:too\s+expensive|high\s+price|low\s+margin|complaint|problem|issue|not\s+moving|won't\s+buy|don't\s+want|already\s+have\s+enough|damaged|expired)\b",
     re.IGNORECASE,
 )
 GREETING_ADDRESSEE_PATTERN = re.compile(
@@ -150,6 +154,7 @@ class AIAnalysisService:
             assessments=self._normalize_assessments(
                 raw_result.checklist_assessments,
                 checklist_activities,
+                transcript=transcript,
             ),
         )
         safe_intelligence, normalized_assessments = self._verify_checklist_against_transcript(
@@ -454,43 +459,61 @@ class AIAnalysisService:
             }
         )
 
-        # Ensure checklist does not wrongly mark order_replenishment_opportunities as MISSED
+        # Ensure checklist does not wrongly mark order_replenishment_opportunities as MISSED or NA
+        has_clear_order_seg = any(
+            not seg.is_uncertain
+            and "[inaudible]" not in (seg.text or "").lower()
+            and (
+                ORDER_PROPOSAL_PATTERN.search(seg.text or "")
+                or DELIVERY_COMMITMENT_PATTERN.search(seg.text or "")
+            )
+            for seg in transcript.segments
+        )
         updated_assessments: List[GeminiChecklistAssessment] = []
         for item in assessments:
-            if item.activity_id == "order_replenishment_opportunities" and (
-                item.status == ChecklistStatus.MISSED
-                or (
+            if item.activity_id == "order_replenishment_opportunities":
+                if (
+                    item.status in (ChecklistStatus.COVERED_AND_ANSWERED, ChecklistStatus.DISCUSSED_BUT_INCOMPLETE)
+                    and not (item.evidence or "").strip()
+                    and evidence_quote
+                ):
+                    updated_assessments.append(item.model_copy(update={"evidence": evidence_quote}))
+                    continue
+                is_wrongly_missed_or_na = item.status == ChecklistStatus.MISSED or (
                     item.status == ChecklistStatus.NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE
-                    and item.internal_substatus != InternalChecklistSubstatus.INSUFFICIENT_EVIDENCE
+                    and (
+                        item.internal_substatus != InternalChecklistSubstatus.INSUFFICIENT_EVIDENCE
+                        or has_clear_order_seg
+                    )
                 )
-            ):
-                if has_proposal and has_delivery and evidence_quote:
-                    updated_assessments.append(
-                        GeminiChecklistAssessment(
-                            activity_id="order_replenishment_opportunities",
-                            status=ChecklistStatus.COVERED_AND_ANSWERED,
-                            internal_substatus=InternalChecklistSubstatus.COVERED_AND_ANSWERED,
-                            evidence=evidence_quote,
-                            rationale=(
-                                "Conversation includes an order/replenishment proposal with quantities and a delivery commitment."
-                            ),
+                if is_wrongly_missed_or_na:
+                    if has_proposal and has_delivery and evidence_quote:
+                        updated_assessments.append(
+                            GeminiChecklistAssessment(
+                                activity_id="order_replenishment_opportunities",
+                                status=ChecklistStatus.COVERED_AND_ANSWERED,
+                                internal_substatus=InternalChecklistSubstatus.COVERED_AND_ANSWERED,
+                                evidence=evidence_quote,
+                                rationale=(
+                                    "Conversation includes an order/replenishment proposal with quantities and a delivery commitment."
+                                ),
+                            )
                         )
-                    )
-                    continue
-                elif (has_proposal or new_orders) and (evidence_quote or new_orders[0].evidence):
-                    ev = evidence_quote or new_orders[0].evidence
-                    updated_assessments.append(
-                        GeminiChecklistAssessment(
-                            activity_id="order_replenishment_opportunities",
-                            status=ChecklistStatus.DISCUSSED_BUT_INCOMPLETE,
-                            internal_substatus=InternalChecklistSubstatus.DISCUSSED_BUT_INCOMPLETE,
-                            evidence=ev,
-                            rationale=(
-                                "Replenishment/order was proposed without a fully confirmed closing commitment."
-                            ),
+                        continue
+                    elif (has_proposal or new_orders) and (evidence_quote or new_orders[0].evidence):
+                        ev = evidence_quote or new_orders[0].evidence
+                        updated_assessments.append(
+                            GeminiChecklistAssessment(
+                                activity_id="order_replenishment_opportunities",
+                                status=ChecklistStatus.DISCUSSED_BUT_INCOMPLETE,
+                                internal_substatus=InternalChecklistSubstatus.DISCUSSED_BUT_INCOMPLETE,
+                                evidence=ev,
+                                rationale=(
+                                    "Replenishment/order was proposed without a fully confirmed closing commitment."
+                                ),
+                            )
                         )
-                    )
-                    continue
+                        continue
             updated_assessments.append(item)
 
         return updated_intelligence, updated_assessments
@@ -507,15 +530,37 @@ class AIAnalysisService:
         if not segments:
             return intelligence, assessments
 
+        clear_segments = {
+            id(seg)
+            for seg in segments
+            if seg.text and "[inaudible]" not in seg.text.lower() and not seg.is_uncertain
+        }
+        na_count = sum(
+            1
+            for item in assessments
+            if item.status == ChecklistStatus.NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE
+        )
+        call_is_clear = len(clear_segments) >= 3
+        has_objection_cues = any(OBJECTION_CUE_PATTERN.search(s.text or "") for s in segments)
+
         def _fmt(seg: TranscriptSegment) -> str:
             ts = f"[{seg.start_timestamp}] " if seg.start_timestamp else ""
             return f"{ts}{(seg.text or '').strip()}"
 
-        def _is_upgradable(item: GeminiChecklistAssessment) -> bool:
-            return item.status == ChecklistStatus.MISSED or (
-                item.status == ChecklistStatus.NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE
-                and item.internal_substatus != InternalChecklistSubstatus.INSUFFICIENT_EVIDENCE
-            )
+        def _is_upgradable(
+            item: GeminiChecklistAssessment,
+            matched_segs: List[TranscriptSegment],
+        ) -> bool:
+            if item.status == ChecklistStatus.MISSED:
+                return True
+            if item.status == ChecklistStatus.NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE:
+                if item.internal_substatus != InternalChecklistSubstatus.INSUFFICIENT_EVIDENCE:
+                    return True
+                if (call_is_clear and na_count >= 6) or any(
+                    id(seg) in clear_segments for seg in matched_segs
+                ):
+                    return True
+            return False
 
         stock_queries = [seg for seg in segments if STOCK_CHECK_QUERY_PATTERN.search(seg.text or "")]
         stock_answers = [seg for seg in segments if STOCK_LEVEL_ANSWER_PATTERN.search(seg.text or "")]
@@ -621,68 +666,133 @@ class AIAnalysisService:
             }
         )
 
+        stock_matched = stock_queries[:1] + stock_answers[:1]
+        req_matched = (pack_sku_segs[:1] + need_segs[:1]) if need_segs else []
+        movement_matched = movement_segs
+        demand_matched = demand_driver_segs or movement_segs
+
         updated_assessments: List[GeminiChecklistAssessment] = []
         for item in assessments:
-            if item.activity_id == "stock_availability" and _is_upgradable(item) and stock_status and stock_evidence:
-                updated_assessments.append(
-                    GeminiChecklistAssessment(
-                        activity_id="stock_availability",
-                        status=stock_status,
-                        internal_substatus=(
-                            InternalChecklistSubstatus.COVERED_AND_ANSWERED
-                            if stock_status == ChecklistStatus.COVERED_AND_ANSWERED
-                            else InternalChecklistSubstatus.DISCUSSED_BUT_INCOMPLETE
-                        ),
-                        evidence=stock_evidence,
-                        rationale="Representative checked on-hand inventory levels and received stock counts in transcript.",
+            if item.activity_id == "stock_availability":
+                if (
+                    item.status in (ChecklistStatus.COVERED_AND_ANSWERED, ChecklistStatus.DISCUSSED_BUT_INCOMPLETE)
+                    and not (item.evidence or "").strip()
+                    and stock_evidence
+                ):
+                    updated_assessments.append(item.model_copy(update={"evidence": stock_evidence}))
+                    continue
+                if _is_upgradable(item, stock_matched) and stock_status and stock_evidence:
+                    updated_assessments.append(
+                        GeminiChecklistAssessment(
+                            activity_id="stock_availability",
+                            status=stock_status,
+                            internal_substatus=(
+                                InternalChecklistSubstatus.COVERED_AND_ANSWERED
+                                if stock_status == ChecklistStatus.COVERED_AND_ANSWERED
+                                else InternalChecklistSubstatus.DISCUSSED_BUT_INCOMPLETE
+                            ),
+                            evidence=stock_evidence,
+                            rationale="Representative checked on-hand inventory levels and received stock counts in transcript.",
+                        )
                     )
-                )
-                continue
-            if item.activity_id == "product_requirements" and _is_upgradable(item) and req_status and req_evidence:
-                updated_assessments.append(
-                    GeminiChecklistAssessment(
-                        activity_id="product_requirements",
-                        status=req_status,
-                        internal_substatus=InternalChecklistSubstatus.COVERED_AND_ANSWERED,
-                        evidence=req_evidence,
-                        rationale="Representative checked specific product variants/pack sizes and captured retailer SKU needs.",
+                    continue
+            if item.activity_id == "product_requirements":
+                if (
+                    item.status in (ChecklistStatus.COVERED_AND_ANSWERED, ChecklistStatus.DISCUSSED_BUT_INCOMPLETE)
+                    and not (item.evidence or "").strip()
+                    and req_evidence
+                ):
+                    updated_assessments.append(item.model_copy(update={"evidence": req_evidence}))
+                    continue
+                if _is_upgradable(item, req_matched) and req_status and req_evidence:
+                    updated_assessments.append(
+                        GeminiChecklistAssessment(
+                            activity_id="product_requirements",
+                            status=req_status,
+                            internal_substatus=InternalChecklistSubstatus.COVERED_AND_ANSWERED,
+                            evidence=req_evidence,
+                            rationale="Representative checked specific product variants/pack sizes and captured retailer SKU needs.",
+                        )
                     )
-                )
-                continue
-            if item.activity_id == "product_movement" and _is_upgradable(item) and movement_status and movement_evidence:
-                updated_assessments.append(
-                    GeminiChecklistAssessment(
-                        activity_id="product_movement",
-                        status=movement_status,
-                        internal_substatus=(
-                            InternalChecklistSubstatus.COVERED_AND_ANSWERED
-                            if movement_status == ChecklistStatus.COVERED_AND_ANSWERED
-                            else InternalChecklistSubstatus.DISCUSSED_BUT_INCOMPLETE
-                        ),
-                        evidence=movement_evidence,
-                        rationale="Sell-through velocity / monthly unit volume was asked and answered in transcript.",
+                    continue
+            if item.activity_id == "product_movement":
+                if (
+                    item.status in (ChecklistStatus.COVERED_AND_ANSWERED, ChecklistStatus.DISCUSSED_BUT_INCOMPLETE)
+                    and not (item.evidence or "").strip()
+                    and movement_evidence
+                ):
+                    updated_assessments.append(item.model_copy(update={"evidence": movement_evidence}))
+                    continue
+                if _is_upgradable(item, movement_matched) and movement_status and movement_evidence:
+                    updated_assessments.append(
+                        GeminiChecklistAssessment(
+                            activity_id="product_movement",
+                            status=movement_status,
+                            internal_substatus=(
+                                InternalChecklistSubstatus.COVERED_AND_ANSWERED
+                                if movement_status == ChecklistStatus.COVERED_AND_ANSWERED
+                                else InternalChecklistSubstatus.DISCUSSED_BUT_INCOMPLETE
+                            ),
+                            evidence=movement_evidence,
+                            rationale="Sell-through velocity / monthly unit volume was asked and answered in transcript.",
+                        )
                     )
-                )
-                continue
-            if item.activity_id == "current_demand" and _is_upgradable(item) and demand_status and demand_evidence:
-                updated_assessments.append(
-                    GeminiChecklistAssessment(
-                        activity_id="current_demand",
-                        status=demand_status,
-                        internal_substatus=(
-                            InternalChecklistSubstatus.COVERED_AND_ANSWERED
-                            if demand_status == ChecklistStatus.COVERED_AND_ANSWERED
-                            else InternalChecklistSubstatus.DISCUSSED_BUT_INCOMPLETE
-                        ),
-                        evidence=demand_evidence,
-                        rationale=(
-                            "Customer/patient demand drivers were explored in transcript."
-                            if demand_status == ChecklistStatus.COVERED_AND_ANSWERED
-                            else "Monthly unit sales volume was queried, though underlying patient or seasonal demand drivers were not explored."
-                        ),
+                    continue
+            if item.activity_id == "current_demand":
+                if (
+                    item.status in (ChecklistStatus.COVERED_AND_ANSWERED, ChecklistStatus.DISCUSSED_BUT_INCOMPLETE)
+                    and not (item.evidence or "").strip()
+                    and demand_evidence
+                ):
+                    updated_assessments.append(item.model_copy(update={"evidence": demand_evidence}))
+                    continue
+                if _is_upgradable(item, demand_matched) and demand_status and demand_evidence:
+                    updated_assessments.append(
+                        GeminiChecklistAssessment(
+                            activity_id="current_demand",
+                            status=demand_status,
+                            internal_substatus=(
+                                InternalChecklistSubstatus.COVERED_AND_ANSWERED
+                                if demand_status == ChecklistStatus.COVERED_AND_ANSWERED
+                                else InternalChecklistSubstatus.DISCUSSED_BUT_INCOMPLETE
+                            ),
+                            evidence=demand_evidence,
+                            rationale=(
+                                "Customer/patient demand drivers were explored in transcript."
+                                if demand_status == ChecklistStatus.COVERED_AND_ANSWERED
+                                else "Monthly unit sales volume was queried, though underlying patient or seasonal demand drivers were not explored."
+                            ),
+                        )
                     )
-                )
-                continue
+                    continue
+            # Prevent bulk INSUFFICIENT_EVIDENCE / NA collapse on clearly intelligible transcripts
+            if (
+                call_is_clear
+                and na_count >= 6
+                and item.status == ChecklistStatus.NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE
+            ):
+                if item.activity_id == "objections" and not has_objection_cues:
+                    updated_assessments.append(
+                        GeminiChecklistAssessment(
+                            activity_id="objections",
+                            status=ChecklistStatus.NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE,
+                            internal_substatus=InternalChecklistSubstatus.NOT_APPLICABLE,
+                            evidence=None,
+                            rationale="No retailer objections or barriers were raised during this visit.",
+                        )
+                    )
+                    continue
+                if item.activity_id != "objections":
+                    updated_assessments.append(
+                        GeminiChecklistAssessment(
+                            activity_id=item.activity_id,
+                            status=ChecklistStatus.MISSED,
+                            internal_substatus=InternalChecklistSubstatus.MISSED,
+                            evidence=None,
+                            rationale="Expected sales checklist activity was not discussed during this intelligible call.",
+                        )
+                    )
+                    continue
             updated_assessments.append(item)
 
         return updated_intelligence, updated_assessments
@@ -691,10 +801,71 @@ class AIAnalysisService:
     def _normalize_assessments(
         assessments: List[GeminiChecklistAssessment],
         checklist_activities: List[Dict[str, Any]],
+        *,
+        transcript: Optional[TranscriptData] = None,
     ) -> List[GeminiChecklistAssessment]:
-        by_id = {item.activity_id: item for item in assessments}
-        normalized: List[GeminiChecklistAssessment] = []
+        def _canon(value: str) -> str:
+            return re.sub(r"[^a-z0-9]+", "", (value or "").lower())
 
+        alias_to_canonical: Dict[str, str] = {}
+        shorthand_aliases = {
+            "business": "business_performance",
+            "businessperformance": "business_performance",
+            "demand": "current_demand",
+            "currentdemand": "current_demand",
+            "stock": "stock_availability",
+            "stockavailability": "stock_availability",
+            "competitor": "competitor_activity",
+            "competitors": "competitor_activity",
+            "competitoractivity": "competitor_activity",
+            "pricing": "pricing_concerns",
+            "price": "pricing_concerns",
+            "pricingconcerns": "pricing_concerns",
+            "requirements": "product_requirements",
+            "productrequirements": "product_requirements",
+            "productdemand": "product_requirements",
+            "schemes": "promotional_schemes",
+            "promotions": "promotional_schemes",
+            "promotionalschemes": "promotional_schemes",
+            "movement": "product_movement",
+            "productmovement": "product_movement",
+            "objection": "objections",
+            "objections": "objections",
+            "order": "order_replenishment_opportunities",
+            "replenishment": "order_replenishment_opportunities",
+            "orderreplenishment": "order_replenishment_opportunities",
+            "orderopportunities": "order_replenishment_opportunities",
+            "orderreplenishmentopportunities": "order_replenishment_opportunities",
+        }
+        valid_ids = {act["id"] for act in checklist_activities}
+        for alias, target_id in shorthand_aliases.items():
+            if target_id in valid_ids:
+                alias_to_canonical[alias] = target_id
+
+        for act in checklist_activities:
+            act_id = act["id"]
+            alias_to_canonical[act_id] = act_id
+            alias_to_canonical[_canon(act_id)] = act_id
+            alias_to_canonical[_canon(act.get("name", ""))] = act_id
+            if act.get("order") is not None:
+                alias_to_canonical[str(act["order"])] = act_id
+
+        by_id: Dict[str, GeminiChecklistAssessment] = {}
+        for item in assessments:
+            raw_id = (item.activity_id or "").strip()
+            canonical = alias_to_canonical.get(raw_id) or alias_to_canonical.get(_canon(raw_id))
+            if canonical and canonical not in by_id:
+                by_id[canonical] = item
+
+        transcript_is_intelligible = bool(
+            transcript
+            and any(
+                seg.text and "[inaudible]" not in seg.text.lower()
+                for seg in transcript.segments
+            )
+        )
+
+        normalized: List[GeminiChecklistAssessment] = []
         for activity in checklist_activities:
             activity_id = activity["id"]
             if activity_id in by_id:
@@ -713,6 +884,27 @@ class AIAnalysisService:
                         or "Evaluated from transcript evidence.",
                     )
                 )
+            elif transcript_is_intelligible:
+                if activity_id == "objections":
+                    normalized.append(
+                        GeminiChecklistAssessment(
+                            activity_id=activity_id,
+                            status=ChecklistStatus.NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE,
+                            internal_substatus=InternalChecklistSubstatus.NOT_APPLICABLE,
+                            evidence=None,
+                            rationale="No retailer objections raised during this visit.",
+                        )
+                    )
+                else:
+                    normalized.append(
+                        GeminiChecklistAssessment(
+                            activity_id=activity_id,
+                            status=ChecklistStatus.MISSED,
+                            internal_substatus=InternalChecklistSubstatus.MISSED,
+                            evidence=None,
+                            rationale="Expected sales activity was omitted during the visit conversation.",
+                        )
+                    )
             else:
                 normalized.append(
                     GeminiChecklistAssessment(

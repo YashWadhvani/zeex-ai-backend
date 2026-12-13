@@ -66,10 +66,13 @@ STRICT ACCURACY & EPISTEMIC RULES:
      * `order_replenishment_opportunities`: an explicit restock quantity proposal/capture with a confirmation or delivery timeline (e.g. two boxes of 30g tomorrow morning, or adding 10 bottles in the app) IS COVERED_AND_ANSWERED (or DISCUSSED_BUT_INCOMPLETE if proposed without confirmation).
      * `promotional_schemes`: ONLY mark COVERED_AND_ANSWERED if the representative actually communicated/explained a specific active scheme or offer. Merely asking whether a scheme exists without communicating an actual scheme is DISCUSSED_BUT_INCOMPLETE (or MISSED), NEVER COVERED_AND_ANSWERED.
    - "DISCUSSED_BUT_INCOMPLETE": Touched on partially or indirectly (e.g. unit volume asked without customer demand drivers; scheme asked about without communicating an offer; retailer raised a need without full rep follow-up).
-   - "MISSED": An expected sales activity that was genuinely omitted / not discussed during an otherwise intelligible call. NEVER mark an activity MISSED if the transcript contains a question or discussion on it; conversely, NEVER mark an omitted expected activity as NOT_APPLICABLE merely because it was not discussed.
+   - "MISSED": An expected sales activity that was genuinely omitted / not discussed during an otherwise intelligible call. NEVER mark an activity MISSED if the transcript contains a question or discussion on it; conversely, NEVER mark an omitted expected activity as NOT_APPLICABLE or INSUFFICIENT_EVIDENCE merely because it was not discussed.
    - "NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE": Use ONLY when:
-     * (`internal_substatus="NOT_APPLICABLE"`): the activity genuinely does not apply to this visit (e.g., `objections` when the retailer raised no objections or barriers), OR
-     * (`internal_substatus="INSUFFICIENT_EVIDENCE"`): the recording is cut off, `[inaudible]`, or too acoustically uncertain to verify whether the activity occurred.
+     * (`internal_substatus="NOT_APPLICABLE"`): the activity genuinely does not apply to this visit (specifically `objections` when the retailer raised no objections or barriers), OR
+     * (`internal_substatus="INSUFFICIENT_EVIDENCE"`): the audio itself is cut off or `[inaudible]` across the call. When the transcript has clear intelligible dialogue, NEVER stamp all items as INSUFFICIENT_EVIDENCE!
+   REQUIRED OUTPUT RULE FOR `checklist_assessments`:
+   - You MUST return ALL 10 objects in `checklist_assessments`, each using the EXACT snake_case `activity_id` from `CHECKLIST ACTIVITIES TO EVALUATE`:
+     `business_performance`, `current_demand`, `stock_availability`, `competitor_activity`, `pricing_concerns`, `product_requirements`, `promotional_schemes`, `product_movement`, `objections`, `order_replenishment_opportunities`.
    Always populate `internal_substatus` with one of: "COVERED_AND_ANSWERED", "DISCUSSED_BUT_INCOMPLETE", "MISSED", "NOT_APPLICABLE", "INSUFFICIENT_EVIDENCE".
 8. EVIDENCE & NO-DUPLICATION RULES:
    - Provide a direct supporting transcript quote (with `[MM:SS]` timestamp) for EVERY COVERED_AND_ANSWERED or DISCUSSED_BUT_INCOMPLETE classification.

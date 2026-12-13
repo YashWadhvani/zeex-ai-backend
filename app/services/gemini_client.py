@@ -273,14 +273,29 @@ class GeminiClientWrapper:
             )
 
         if provider == "gemini":
-            return self._generate_with_gemini(
-                contents=contents,
-                response_schema=response_schema,
-                system_instruction=system_instruction,
-                temperature=temperature,
-            )
+            try:
+                return self._generate_with_gemini(
+                    contents=contents,
+                    response_schema=response_schema,
+                    system_instruction=system_instruction,
+                    temperature=temperature,
+                )
+            except (AIServiceError, ConfigurationError) as exc:
+                if self.settings.is_groq_configured:
+                    logger.warning(
+                        "Gemini failed in 'gemini' mode (%s); falling back to Groq LLM '%s'.",
+                        getattr(exc, "error_code", type(exc).__name__),
+                        self.settings.groq_llm_model,
+                    )
+                    return self._generate_with_groq(
+                        contents=contents,
+                        response_schema=response_schema,
+                        system_instruction=system_instruction,
+                        temperature=temperature,
+                    )
+                raise
 
-        # "auto" mode: prefer Gemini when configured, fail over to Groq on outage/503/404
+        # "auto" mode: prefer Gemini when configured, fail over to Groq on outage/error
         if self.settings.is_gemini_configured:
             try:
                 return self._generate_with_gemini(
@@ -289,11 +304,11 @@ class GeminiClientWrapper:
                     system_instruction=system_instruction,
                     temperature=temperature,
                 )
-            except AIServiceError as exc:
+            except (AIServiceError, ConfigurationError) as exc:
                 if self.settings.is_groq_configured:
                     logger.warning(
                         "Gemini failed (%s); failing over to Groq LLM '%s'.",
-                        exc.error_code,
+                        getattr(exc, "error_code", type(exc).__name__),
                         self.settings.groq_llm_model,
                     )
                     return self._generate_with_groq(
@@ -357,10 +372,12 @@ class GeminiClientWrapper:
                     active_model,
                     reason_label,
                 )
+                # If Groq fallback is configured, bound Gemini failover retries so requests don't time out
+                gemini_candidate_limit = 1 if self.settings.is_groq_configured else 4
                 candidates = _select_diverse_candidates(
                     self._discover_active_models(client),
                     exclude_model=active_model,
-                    limit=4,
+                    limit=gemini_candidate_limit,
                 )
                 logger.info("Failover candidates selected: %s", candidates)
                 last_exc: Exception = exc
@@ -393,8 +410,8 @@ class GeminiClientWrapper:
                         continue
 
                 # If constrained-decoding response_schema hit 503/504 across models,
-                # try plain JSON mode once (still validated strictly by Pydantic locally).
-                if response is None and is_transient:
+                # try plain JSON mode once (skip when Groq fallback is available to stay fast).
+                if response is None and is_transient and not self.settings.is_groq_configured:
                     json_only_config = {
                         k: v for k, v in config.items() if k != "response_schema"
                     }
@@ -727,8 +744,16 @@ class GeminiClientWrapper:
         }
 
         try:
-            return self._validate_groq_json(cleaned_json, response_schema), usage_meta
-        except (ValidationError, json.JSONDecodeError) as exc:
+            validated = self._validate_groq_json(cleaned_json, response_schema)
+            if (
+                "checklist_assessments" in response_schema.model_fields
+                and len(getattr(validated, "checklist_assessments", []) or []) == 0
+            ):
+                raise ValueError(
+                    "checklist_assessments must contain assessments for all 10 checklist activities."
+                )
+            return validated, usage_meta
+        except (ValidationError, ValueError, json.JSONDecodeError) as exc:
             logger.warning(
                 "Groq JSON output failed schema validation (%s); attempting 1 corrective retry...",
                 str(exc)[:180],
@@ -777,20 +802,108 @@ class GeminiClientWrapper:
 
     @staticmethod
     def _validate_groq_json(raw_json: str, response_schema: Type[SchemaT]) -> SchemaT:
-        """Normalize common LLM JSON nesting/null quirks before strict Pydantic validation."""
+        """Normalize common LLM JSON nesting/key/status quirks before strict Pydantic validation."""
         data = json.loads(raw_json)
         if isinstance(data, dict):
-            # Lift misplaced checklist_assessments if nested under conversation_intelligence
             ci = data.get("conversation_intelligence")
-            if (
-                "checklist_assessments" in response_schema.model_fields
-                and "checklist_assessments" not in data
-                and isinstance(ci, dict)
-            ):
-                if "checklist_assessments" in ci:
-                    data["checklist_assessments"] = ci.pop("checklist_assessments")
-                elif "checklist" in ci:
-                    data["checklist_assessments"] = ci.pop("checklist")
+
+            # Lift misplaced or aliased checklist_assessments
+            if "checklist_assessments" in response_schema.model_fields:
+                existing_ca = data.get("checklist_assessments")
+                if not existing_ca:
+                    for key in (
+                        "assessments",
+                        "checklist",
+                        "checklist_evaluation",
+                        "checklist_items",
+                        "checklist_results",
+                    ):
+                        if data.get(key):
+                            data["checklist_assessments"] = data.pop(key)
+                            break
+                if not data.get("checklist_assessments") and isinstance(ci, dict):
+                    for key in (
+                        "checklist_assessments",
+                        "assessments",
+                        "checklist",
+                        "checklist_items",
+                    ):
+                        if ci.get(key):
+                            data["checklist_assessments"] = ci.pop(key)
+                            break
+
+                raw_ca = data.get("checklist_assessments")
+                if isinstance(raw_ca, dict):
+                    converted_ca = []
+                    for k, v in raw_ca.items():
+                        if isinstance(v, dict):
+                            item_copy = dict(v)
+                            item_copy.setdefault("activity_id", str(k))
+                            converted_ca.append(item_copy)
+                        elif isinstance(v, str):
+                            converted_ca.append(
+                                {
+                                    "activity_id": str(k),
+                                    "status": v,
+                                    "rationale": "Evaluated from transcript.",
+                                }
+                            )
+                    raw_ca = converted_ca
+                    data["checklist_assessments"] = raw_ca
+
+                if isinstance(raw_ca, list):
+                    status_aliases = {
+                        "COVERED": "COVERED_AND_ANSWERED",
+                        "COVERED_AND_ANSWERED": "COVERED_AND_ANSWERED",
+                        "DISCUSSED": "DISCUSSED_BUT_INCOMPLETE",
+                        "INCOMPLETE": "DISCUSSED_BUT_INCOMPLETE",
+                        "PARTIAL": "DISCUSSED_BUT_INCOMPLETE",
+                        "DISCUSSED_BUT_INCOMPLETE": "DISCUSSED_BUT_INCOMPLETE",
+                        "MISSED": "MISSED",
+                        "NOT_APPLICABLE": "NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE",
+                        "NA": "NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE",
+                        "N/A": "NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE",
+                        "INSUFFICIENT_EVIDENCE": "NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE",
+                        "NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE": "NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE",
+                    }
+                    normalized_ca = []
+                    for idx_item, item in enumerate(raw_ca):
+                        if not isinstance(item, dict):
+                            continue
+                        obj = dict(item)
+                        if not obj.get("activity_id"):
+                            for alias in ("id", "activity", "name", "activity_name", "title"):
+                                if obj.get(alias):
+                                    obj["activity_id"] = str(obj[alias])
+                                    break
+                            else:
+                                obj["activity_id"] = str(idx_item + 1)
+                        raw_status = str(obj.get("status", "") or "").strip().upper().replace(" ", "_")
+                        if raw_status in status_aliases:
+                            if raw_status in ("NOT_APPLICABLE", "NA", "N/A") and not obj.get("internal_substatus"):
+                                obj["internal_substatus"] = "NOT_APPLICABLE"
+                            elif raw_status == "INSUFFICIENT_EVIDENCE" and not obj.get("internal_substatus"):
+                                obj["internal_substatus"] = "INSUFFICIENT_EVIDENCE"
+                            obj["status"] = status_aliases[raw_status]
+                        if not obj.get("rationale"):
+                            obj["rationale"] = "Evaluated from transcript evidence."
+                        normalized_ca.append(obj)
+                    data["checklist_assessments"] = normalized_ca
+
+            # Normalize speaker_attributions aliases
+            raw_sa = data.get("speaker_attributions")
+            if isinstance(raw_sa, list):
+                normalized_sa = []
+                for sa in raw_sa:
+                    if not isinstance(sa, dict):
+                        continue
+                    sa_obj = dict(sa)
+                    if "segment_index" not in sa_obj and "index" in sa_obj:
+                        sa_obj["segment_index"] = sa_obj.pop("index")
+                    if "speaker" not in sa_obj and "role" in sa_obj:
+                        sa_obj["speaker"] = sa_obj.pop("role")
+                    normalized_sa.append(sa_obj)
+                data["speaker_attributions"] = normalized_sa
 
             # Lift 'coaching' alias to 'draft_coaching' when present
             if (
@@ -799,6 +912,11 @@ class GeminiClientWrapper:
                 and isinstance(data.get("coaching"), dict)
             ):
                 data["draft_coaching"] = data.pop("coaching")
+
+            # Ensure required conversation_intelligence dict exists
+            if "conversation_intelligence" in response_schema.model_fields and not isinstance(ci, dict):
+                data["conversation_intelligence"] = {}
+                ci = data["conversation_intelligence"]
 
             # Coerce null lists inside conversation_intelligence to []
             if isinstance(ci, dict):
