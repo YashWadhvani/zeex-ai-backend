@@ -130,11 +130,10 @@ def _build_token_usage_summary(
     summary="Analyze an uploaded field-sales visit recording",
     description=(
         "Accepts a WAV (.wav) or M4A (.m4a) audio recording via multipart/form-data, "
-        "validates the audio, transcribes it with Python SpeechRecognition, "
-        "sends the transcript to Gemini for speaker attribution and structured sales intelligence, "
-        "evaluates the 10-activity sales checklist deterministically in Python, "
-        "generates evidence-grounded AI coaching recommendations, records performance metrics, "
-        "and persists the analysis in SQLite."
+        "validates the audio, transcribes it using Groq Whisper (whisper-large-v3) or SpeechRecognition "
+        "(configurable via STT_PROVIDER), sends the transcript to the configured LLM (Gemini/Groq) for "
+        "speaker attribution, sales intelligence, and draft coaching, evaluates the 10-activity checklist "
+        "deterministically in Python, and persists the analysis in SQLite."
     ),
 )
 async def analyze_visit(

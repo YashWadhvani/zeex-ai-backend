@@ -70,17 +70,19 @@ tests/
    ```bash
    cp .env.example .env
    ```
-   Edit `.env` and set your Gemini and/or Groq API keys:
+   Edit `.env` and set your Gemini and/or Groq API keys and STT provider:
    ```env
    LLM_PROVIDER=auto
    GEMINI_API_KEY=your_actual_gemini_api_key
    GEMINI_MODEL=gemini-2.5-flash
    GROQ_API_KEY=your_actual_groq_api_key
    GROQ_LLM_MODEL=llama-3.3-70b-versatile
+   STT_PROVIDER=groq
+   GROQ_STT_MODEL=whisper-large-v3
    STT_LANGUAGE=en-IN
    STT_CHUNK_SECONDS=30
    ```
-   > **Notes:** `.env` is excluded via `.gitignore`. Never commit API keys. With `LLM_PROVIDER=auto` (default), Gemini runs first and automatically fails over to Groq (`llama-3.3-70b-versatile`) if Gemini hits `503`/`504` capacity errors. Set `LLM_PROVIDER=groq` to use Groq directly for ultra-fast analysis & coaching.
+   > **Notes:** `.env` is excluded via `.gitignore`. Never commit API keys. Set `STT_PROVIDER=groq` (default) to use Groq's `whisper-large-v3` (requires `GROQ_API_KEY`, max 25 MB upload), or `STT_PROVIDER=speech_recognition` to switch to Python `SpeechRecognition`. With `LLM_PROVIDER=auto`, Gemini runs first and automatically fails over to Groq on `503`/`504` capacity errors; set `LLM_PROVIDER=groq` to use Groq directly.
 
 ---
 
@@ -109,6 +111,8 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 - **Build command:** `pip install -r requirements.txt`
 - **Start command:** `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
 - **Render Environment Variables:**
+  - `STT_PROVIDER=groq` (or `speech_recognition`)
+  - `GROQ_STT_MODEL=whisper-large-v3`
   - `LLM_PROVIDER=auto` (or `groq` to bypass Gemini 503s directly)
   - `GEMINI_API_KEY` and/or `GROQ_API_KEY`
   - *(Optional)* `GROQ_LLM_MODEL=llama-3.3-70b-versatile`, `STT_LANGUAGE=en-IN`, `STT_CHUNK_SECONDS=30`
@@ -157,10 +161,15 @@ Check service status, database connectivity, and Gemini configuration.
     "status": "healthy",
     "app_name": "Zeex AI - AI-Powered Sales Coach API",
     "version": "1.0.0",
-    "stt_engine": "speech_recognition",
+    "stt_provider": "groq",
+    "stt_engine": "groq-whisper",
+    "stt_model": "whisper-large-v3",
     "stt_language": "en-IN",
+    "llm_provider": "auto",
     "gemini_configured": true,
     "gemini_model": "gemini-2.5-flash",
+    "groq_configured": true,
+    "groq_llm_model": "llama-3.3-70b-versatile",
     "database_status": "connected",
     "timestamp_utc": "2026-12-12T08:45:00Z"
   }

@@ -12,7 +12,9 @@ def test_health_endpoint_returns_ok(client: TestClient) -> None:
     assert body["message"] == "Service is running."
     assert body["data"]["status"] == "healthy"
     assert body["data"]["database_status"] == "connected"
-    assert body["data"]["stt_engine"] == "speech_recognition"
+    assert body["data"]["stt_provider"] == "groq"
+    assert body["data"]["stt_engine"] == "groq-whisper"
+    assert body["data"]["stt_model"] == "whisper-large-v3"
     assert "stt_language" in body["data"]
     assert "llm_provider" in body["data"]
     assert "gemini_configured" in body["data"]

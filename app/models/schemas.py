@@ -86,7 +86,9 @@ class HealthData(BaseModel):
     status: str = Field(..., examples=["healthy"])
     app_name: str
     version: str
-    stt_engine: str = Field(default="speech_recognition")
+    stt_provider: str = Field(default="groq")
+    stt_engine: str = Field(default="groq-whisper")
+    stt_model: str = Field(default="whisper-large-v3")
     stt_language: str = Field(default="en-IN")
     llm_provider: str = Field(default="auto")
     gemini_configured: bool

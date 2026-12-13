@@ -40,6 +40,8 @@ class Settings(BaseSettings):
     groq_api_key: str = Field(default="")
     groq_llm_model: str = Field(default="llama-3.3-70b-versatile")
 
+    stt_provider: Literal["groq", "speech_recognition"] = Field(default="groq")
+    groq_stt_model: str = Field(default="whisper-large-v3")
     stt_language: str = Field(default="en-IN")
     stt_chunk_seconds: int = Field(default=30, ge=5, le=60)
 

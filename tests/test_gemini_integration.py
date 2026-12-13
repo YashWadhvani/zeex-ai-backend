@@ -777,7 +777,11 @@ def test_speech_recognition_parallel_chunks_preserve_order(
     monkeypatch.setattr(sr.Recognizer, "record", _fake_record)
     monkeypatch.setattr("app.services.transcription_service.sr.Recognizer", FakeParallelRecognizer)
 
-    settings = Settings(stt_language="en-IN", stt_chunk_seconds=5)
+    settings = Settings(
+        stt_provider="speech_recognition",
+        stt_language="en-IN",
+        stt_chunk_seconds=5,
+    )
     service = TranscriptionService(settings=settings)
     wav_bytes = make_valid_wav_bytes(duration_ms=11_000)  # 3 chunks: 0-5, 5-10, 10-11
     audio = ValidatedAudio(
@@ -791,6 +795,60 @@ def test_speech_recognition_parallel_chunks_preserve_order(
     result = service.transcribe(audio)
     assert [seg.text for seg in result.segments] == ["chunk-1", "chunk-2", "chunk-3"]
     assert [seg.start_timestamp for seg in result.segments] == ["00:00", "00:05", "00:10"]
+
+
+def test_groq_whisper_large_v3_stt_and_provider_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_groq_client = MagicMock()
+    mock_groq_client.audio.transcriptions.create.return_value = SimpleNamespace(
+        text="Send two boxes of 30g tomorrow morning.",
+        language="english",
+        duration=14.2,
+        segments=[
+            {
+                "start": 0.5,
+                "end": 5.2,
+                "text": " Send two boxes of 30g tomorrow morning. ",
+                "avg_logprob": -0.18,
+                "no_speech_prob": 0.01,
+            }
+        ],
+    )
+    monkeypatch.setattr("app.services.transcription_service.Groq", lambda api_key: mock_groq_client)
+
+    settings = Settings(
+        stt_provider="groq",
+        groq_api_key="gsk_stt_test",
+        groq_stt_model="whisper-large-v3",
+    )
+    service = TranscriptionService(settings=settings)
+    wav_bytes = make_valid_wav_bytes(duration_ms=2000)
+    audio = ValidatedAudio(
+        filename="mock_call_02.wav",
+        audio_format="wav",
+        mime_type="audio/wav",
+        size_bytes=len(wav_bytes),
+        content=wav_bytes,
+    )
+
+    result = service.transcribe(audio)
+    call_kwargs = mock_groq_client.audio.transcriptions.create.call_args.kwargs
+    assert call_kwargs["model"] == "whisper-large-v3"
+    assert call_kwargs["response_format"] == "verbose_json"
+    assert result.stt_engine_used == "groq:whisper-large-v3"
+    assert result.audio_duration_seconds == 14.2
+    assert result.primary_language == "English"
+    assert result.segments[0].text == "Send two boxes of 30g tomorrow morning."
+    assert result.segments[0].is_uncertain is False
+
+    # Missing GROQ_API_KEY raises ConfigurationError when STT_PROVIDER=groq
+    no_key_svc = TranscriptionService(
+        settings=Settings(stt_provider="groq", groq_api_key="")
+    )
+    with pytest.raises(ConfigurationError) as exc_info:
+        no_key_svc.transcribe(audio)
+    assert exc_info.value.error_code == "GROQ_NOT_CONFIGURED"
 
 
 @pytest.mark.skipif(

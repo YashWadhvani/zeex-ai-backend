@@ -149,11 +149,18 @@ def create_app() -> FastAPI:
             logger.exception("Database health check failed")
             db_status = "error"
 
+        is_groq_stt = settings.stt_provider == "groq"
         data = HealthData(
             status="healthy" if db_status == "connected" else "degraded",
             app_name=settings.app_name,
             version=settings.app_version,
-            stt_engine="speech_recognition",
+            stt_provider=settings.stt_provider,
+            stt_engine="groq-whisper" if is_groq_stt else "speech_recognition",
+            stt_model=(
+                settings.groq_stt_model
+                if is_groq_stt
+                else f"google_web_speech({settings.stt_language})"
+            ),
             stt_language=settings.stt_language,
             llm_provider=settings.llm_provider,
             gemini_configured=settings.is_gemini_configured,
