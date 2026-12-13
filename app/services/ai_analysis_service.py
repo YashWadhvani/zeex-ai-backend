@@ -43,25 +43,36 @@ class AIAnalysisService:
                 "start_timestamp": seg.start_timestamp,
                 "end_timestamp": seg.end_timestamp,
                 "text": seg.text,
-                "is_uncertain": seg.is_uncertain,
-                "uncertainty_reason": seg.uncertainty_reason,
+                **({"is_uncertain": True} if seg.is_uncertain else {}),
+                **({"uncertainty_reason": seg.uncertainty_reason} if seg.uncertainty_reason else {}),
             }
             for idx, seg in enumerate(transcript.segments)
         ]
 
         transcript_payload = {
             "primary_language": transcript.primary_language,
-            "secondary_languages": transcript.secondary_languages,
             "timestamps_preserved": transcript.timestamps_preserved,
             "needs_human_review": transcript.needs_human_review,
             "segments": indexed_segments,
-            "full_transcript": transcript.full_transcript,
-            "transcription_notes": transcript.transcription_notes,
+            **(
+                {"full_transcript": transcript.full_transcript}
+                if not indexed_segments
+                else {}
+            ),
         }
+
+        compact_activities = [
+            {
+                "id": act["id"],
+                "name": act["name"],
+                "description": act["description"],
+            }
+            for act in checklist_activities
+        ]
 
         prompt = build_conversation_analysis_prompt(
             transcript_payload=transcript_payload,
-            checklist_activities=checklist_activities,
+            checklist_activities=compact_activities,
         )
 
         raw_result, usage_meta = self.gemini_client.generate_structured_with_meta(

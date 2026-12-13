@@ -146,13 +146,42 @@ def _select_diverse_candidates(
     return selected
 
 
+def _compact_json_schema(node: Any) -> Any:
+    """Recursively strip verbose title/description keys from Pydantic JSON schemas to save LLM tokens."""
+    if isinstance(node, dict):
+        return {
+            k: _compact_json_schema(v)
+            for k, v in node.items()
+            if k not in ("title", "description")
+        }
+    if isinstance(node, list):
+        return [_compact_json_schema(item) for item in node]
+    return node
+
+
+def _extract_json_payload(raw_text: str) -> str:
+    """Extract clean JSON object from raw LLM output, stripping markdown code fences if present."""
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+        cleaned = cleaned.strip()
+    if not cleaned.startswith("{"):
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            cleaned = cleaned[start : end + 1]
+    return cleaned
+
+
 def _build_json_mode_contents(
     contents: List[Any] | str,
     response_schema: Type[BaseModel],
 ) -> List[Any] | str:
+    compact_schema = _compact_json_schema(response_schema.model_json_schema())
     schema_hint = (
         "\n\nReturn ONLY valid JSON conforming strictly to this JSON Schema:\n"
-        + json.dumps(response_schema.model_json_schema(), separators=(",", ":"))
+        + json.dumps(compact_schema, separators=(",", ":"))
     )
     if isinstance(contents, str):
         return contents + schema_hint
@@ -463,6 +492,40 @@ class GeminiClientWrapper:
                 error_code="AI_SCHEMA_VALIDATION_ERROR",
             ) from exc
 
+    @staticmethod
+    def _discover_groq_models(groq_client: Groq, primary_model: str) -> List[str]:
+        """Return ordered Groq chat models, including discovered active models when available."""
+        excluded_tokens = ("whisper", "guard", "tts", "orpheus", "safeguard", "vision")
+        defaults = [primary_model]
+        for fallback in (
+            "llama-3.3-70b-versatile",
+            "openai/gpt-oss-120b",
+            "qwen/qwen3-32b",
+            "llama-3.1-8b-instant",
+        ):
+            if fallback not in defaults:
+                defaults.append(fallback)
+
+        try:
+            listed = groq_client.models.list()
+            active_ids = []
+            for m in getattr(listed, "data", None) or []:
+                mid = getattr(m, "id", "") or ""
+                low = mid.lower()
+                if not mid or any(tok in low for tok in excluded_tokens):
+                    continue
+                active_ids.append(mid)
+            if active_ids:
+                # Keep preferred models that actually exist in active_ids, then append remaining active chat models
+                ordered = [m for m in defaults if m in active_ids]
+                for mid in active_ids:
+                    if mid not in ordered:
+                        ordered.append(mid)
+                return ordered[:5]
+        except Exception:
+            pass
+        return defaults
+
     def _generate_with_groq(
         self,
         *,
@@ -483,7 +546,8 @@ class GeminiClientWrapper:
         else:
             user_text = "\n".join(str(part) for part in contents)
 
-        schema_json = json.dumps(response_schema.model_json_schema(), separators=(",", ":"))
+        compact_schema = _compact_json_schema(response_schema.model_json_schema())
+        schema_json = json.dumps(compact_schema, separators=(",", ":"))
         sys_parts = []
         if system_instruction:
             sys_parts.append(system_instruction)
@@ -498,9 +562,10 @@ class GeminiClientWrapper:
         ]
 
         groq_client = Groq(api_key=self.settings.groq_api_key)
-        candidate_models = [self.settings.groq_llm_model]
-        if self.settings.groq_llm_model != "llama-3.1-8b-instant":
-            candidate_models.append("llama-3.1-8b-instant")
+        candidate_models = self._discover_groq_models(
+            groq_client,
+            self.settings.groq_llm_model,
+        )
 
         response = None
         used_model = candidate_models[0]
@@ -523,11 +588,37 @@ class GeminiClientWrapper:
                     status_code=502,
                     error_code="GROQ_AUTH_ERROR",
                 ) from exc
-            except (RateLimitError, APIStatusError, APIConnectionError) as exc:
+            except APIStatusError as exc:
+                status_code = getattr(exc, "status_code", None)
+                err_msg = str(exc)[:300]
                 logger.warning(
-                    "Groq LLM model '%s' failed (%s); trying next if available.",
+                    "Groq LLM model '%s' failed (status=%s): %s",
+                    model_name,
+                    status_code,
+                    err_msg,
+                )
+                # If Groq rejected response_format=json_object (400 json_validate_failed), retry once without it
+                if status_code == 400 and "json" in err_msg.lower():
+                    try:
+                        response = groq_client.chat.completions.create(
+                            model=model_name,
+                            messages=messages,
+                            temperature=temperature,
+                            timeout=30.0,
+                        )
+                        used_model = model_name
+                        break
+                    except Exception as retry_exc:
+                        last_exc = retry_exc
+                        continue
+                last_exc = exc
+                continue
+            except (RateLimitError, APIConnectionError) as exc:
+                logger.warning(
+                    "Groq LLM model '%s' failed (%s): %s",
                     model_name,
                     getattr(exc, "status_code", type(exc).__name__),
+                    str(exc)[:300],
                 )
                 last_exc = exc
                 continue
@@ -537,15 +628,21 @@ class GeminiClientWrapper:
                     "Unexpected error communicating with Groq AI service.",
                     status_code=502,
                     error_code="GROQ_API_ERROR",
+                    details={"error_type": type(exc).__name__},
                 ) from exc
 
         if response is None:
             status_val = getattr(last_exc, "status_code", None)
+            reason_val = str(last_exc)[:300] if last_exc else "Unknown Groq error"
             raise AIServiceError(
-                f"Groq AI request failed across models (status={status_val}).",
+                f"Groq AI request failed across models (status={status_val}): {reason_val}",
                 status_code=502,
                 error_code="GROQ_API_ERROR",
-                details={"model": used_model, "status_code": status_val},
+                details={
+                    "models_tried": candidate_models,
+                    "status_code": status_val,
+                    "reason": reason_val,
+                },
             ) from last_exc
 
         choices = getattr(response, "choices", None) or []
@@ -560,6 +657,8 @@ class GeminiClientWrapper:
                 status_code=502,
                 error_code="AI_EMPTY_RESPONSE",
             )
+
+        cleaned_json = _extract_json_payload(raw_text)
 
         usage_obj = getattr(response, "usage", None)
         usage_meta = {
@@ -577,7 +676,7 @@ class GeminiClientWrapper:
         }
 
         try:
-            return response_schema.model_validate_json(raw_text), usage_meta
+            return response_schema.model_validate_json(cleaned_json), usage_meta
         except ValidationError as exc:
             logger.warning("Groq JSON output failed schema validation: %s", exc)
             raise AIServiceError(

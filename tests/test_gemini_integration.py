@@ -506,6 +506,18 @@ def test_groq_llm_direct_and_auto_failover_on_gemini_503(
     mock_gemini_client.models.generate_content.assert_not_called()
 
 
+def test_compact_json_schema_and_markdown_extraction() -> None:
+    from app.services.gemini_client import _compact_json_schema, _extract_json_payload
+
+    full_schema = GeminiConversationAnalysisResponse.model_json_schema()
+    compact_schema = _compact_json_schema(full_schema)
+    assert "title" not in compact_schema
+    assert len(str(compact_schema)) < len(str(full_schema))
+
+    fenced = 'Here is the JSON:\n```json\n{"speaker_attributions": []}\n```'
+    assert _extract_json_payload(fenced) == '{"speaker_attributions": []}'
+
+
 def test_speech_recognition_parallel_chunks_preserve_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
