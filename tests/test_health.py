@@ -14,7 +14,10 @@ def test_health_endpoint_returns_ok(client: TestClient) -> None:
     assert body["data"]["database_status"] == "connected"
     assert body["data"]["stt_engine"] == "speech_recognition"
     assert "stt_language" in body["data"]
+    assert "llm_provider" in body["data"]
     assert "gemini_configured" in body["data"]
+    assert "groq_configured" in body["data"]
+    assert "groq_llm_model" in body["data"]
     assert "gemini_configured" in body["data"]
     assert "gemini_model" in body["data"]
     assert response.headers.get("access-control-allow-origin") == "*"

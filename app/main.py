@@ -155,8 +155,11 @@ def create_app() -> FastAPI:
             version=settings.app_version,
             stt_engine="speech_recognition",
             stt_language=settings.stt_language,
+            llm_provider=settings.llm_provider,
             gemini_configured=settings.is_gemini_configured,
             gemini_model=settings.gemini_model,
+            groq_configured=settings.is_groq_configured,
+            groq_llm_model=settings.groq_llm_model,
             database_status=db_status,
             timestamp_utc=datetime.now(timezone.utc),
         )

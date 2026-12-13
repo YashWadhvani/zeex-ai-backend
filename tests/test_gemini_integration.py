@@ -379,6 +379,133 @@ def test_gemini_fails_over_to_alternate_model_on_503(
     assert meta["model_name"] == "gemini-3.5-flash"
 
 
+def test_select_diverse_candidates_spans_tiers() -> None:
+    from app.services.gemini_client import _select_diverse_candidates
+
+    ranked = [
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.6-pro",
+    ]
+    selected = _select_diverse_candidates(ranked, exclude_model="gemini-3.8-flash", limit=4)
+    assert "gemini-3.6-flash" in selected
+    assert "gemini-3.5-flash-lite" in selected
+    assert "gemini-3.6-pro" in selected
+
+
+def test_gemini_falls_back_to_plain_json_mode_when_schema_mode_503s(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from google.genai.errors import APIError
+
+    class Fake503Error(APIError):
+        def __init__(self) -> None:
+            Exception.__init__(self, "503 Service Unavailable")
+            self.code = 503
+
+    settings = Settings(gemini_api_key="fake-json-fallback-key", gemini_model="gemini-3.8-flash")
+    mock_sdk_client = MagicMock()
+    expected_response = GeminiConversationAnalysisResponse(
+        speaker_attributions=[],
+        conversation_intelligence=ConversationIntelligenceData(),
+        checklist_assessments=[],
+    )
+
+    def _side_effect(*, model: str, contents, config):
+        if "response_schema" in config:
+            raise Fake503Error()
+        assert config["response_mime_type"] == "application/json"
+        return SimpleNamespace(
+            parsed=None,
+            text=expected_response.model_dump_json(),
+        )
+
+    mock_sdk_client.models.generate_content.side_effect = _side_effect
+    mock_sdk_client.models.list.return_value = [
+        SimpleNamespace(name="models/gemini-3.8-flash", supported_actions=["generateContent"]),
+        SimpleNamespace(name="models/gemini-3.5-flash-lite", supported_actions=["generateContent"]),
+    ]
+    monkeypatch.setattr("app.services.gemini_client.genai.Client", lambda api_key: mock_sdk_client)
+    monkeypatch.setattr("app.services.gemini_client.time.sleep", lambda _: None)
+
+    wrapper = GeminiClientWrapper(settings=settings)
+    parsed = wrapper.generate_structured(
+        contents="test prompt",
+        response_schema=GeminiConversationAnalysisResponse,
+    )
+    assert isinstance(parsed, GeminiConversationAnalysisResponse)
+
+
+def test_groq_llm_direct_and_auto_failover_on_gemini_503(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from google.genai.errors import APIError
+
+    class Fake503Error(APIError):
+        def __init__(self) -> None:
+            Exception.__init__(self, "503 Service Unavailable")
+            self.code = 503
+
+    expected_response = GeminiConversationAnalysisResponse(
+        speaker_attributions=[],
+        conversation_intelligence=ConversationIntelligenceData(),
+        checklist_assessments=[],
+    )
+
+    mock_gemini_client = MagicMock()
+    mock_gemini_client.models.generate_content.side_effect = Fake503Error()
+    mock_gemini_client.models.list.return_value = []
+
+    mock_groq_client = MagicMock()
+    mock_groq_client.chat.completions.create.return_value = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(content=expected_response.model_dump_json())
+            )
+        ],
+        usage=SimpleNamespace(prompt_tokens=200, completion_tokens=80, total_tokens=280),
+    )
+
+    monkeypatch.setattr("app.services.gemini_client.genai.Client", lambda api_key: mock_gemini_client)
+    monkeypatch.setattr("app.services.gemini_client.Groq", lambda api_key: mock_groq_client)
+    monkeypatch.setattr("app.services.gemini_client.time.sleep", lambda _: None)
+
+    # 1. Auto mode fails over from Gemini 503 to Groq
+    auto_settings = Settings(
+        llm_provider="auto",
+        gemini_api_key="fake-gemini-key",
+        gemini_model="gemini-3.8-flash",
+        groq_api_key="gsk_fake_groq_key",
+        groq_llm_model="llama-3.3-70b-versatile",
+    )
+    auto_wrapper = GeminiClientWrapper(settings=auto_settings)
+    parsed, meta = auto_wrapper.generate_structured_with_meta(
+        contents="test prompt",
+        response_schema=GeminiConversationAnalysisResponse,
+    )
+    assert isinstance(parsed, GeminiConversationAnalysisResponse)
+    assert meta["model_name"] == "groq:llama-3.3-70b-versatile"
+    assert meta["total_tokens"] == 280
+
+    # 2. Explicit llm_provider="groq" calls Groq directly without touching Gemini
+    mock_gemini_client.reset_mock()
+    groq_settings = Settings(
+        llm_provider="groq",
+        groq_api_key="gsk_fake_groq_key",
+        groq_llm_model="llama-3.3-70b-versatile",
+    )
+    groq_wrapper = GeminiClientWrapper(settings=groq_settings)
+    parsed2, meta2 = groq_wrapper.generate_structured_with_meta(
+        contents="test prompt",
+        response_schema=GeminiConversationAnalysisResponse,
+    )
+    assert isinstance(parsed2, GeminiConversationAnalysisResponse)
+    assert meta2["model_name"] == "groq:llama-3.3-70b-versatile"
+    mock_gemini_client.models.generate_content.assert_not_called()
+
+
 def test_speech_recognition_parallel_chunks_preserve_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

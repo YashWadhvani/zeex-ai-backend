@@ -1,6 +1,7 @@
 """Shared Google GenAI SDK client and structured output helper with 404 model discovery."""
 
 import hashlib
+import json
 import logging
 import re
 import time
@@ -8,6 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple, Type, TypeVar
 
 from google import genai
 from google.genai.errors import APIError
+from groq import APIConnectionError, APIStatusError, AuthenticationError, Groq, RateLimitError
 from pydantic import BaseModel, ValidationError
 
 from app.core.config import Settings, get_settings
@@ -106,6 +108,57 @@ def _rank_candidate_model(name: str) -> Tuple[int, Tuple[int, ...], int]:
     return (tier, _extract_version_tuple(lower), 0 if is_dated else 1)
 
 
+def _select_diverse_candidates(
+    ranked_candidates: List[str],
+    *,
+    exclude_model: str,
+    limit: int = 4,
+) -> List[str]:
+    """Pick top candidates across distinct tiers (Flash, Flash-Lite, Pro) so 503 failover spans capacity pools."""
+    filtered = [m for m in ranked_candidates if m != exclude_model]
+    if len(filtered) <= limit:
+        return filtered
+
+    selected: List[str] = []
+    buckets: Dict[str, List[str]] = {
+        "flash": [],
+        "lite": [],
+        "pro": [],
+        "other": [],
+    }
+    for m in filtered:
+        low = m.lower()
+        if "lite" in low:
+            buckets["lite"].append(m)
+        elif "flash" in low:
+            buckets["flash"].append(m)
+        elif "pro" in low:
+            buckets["pro"].append(m)
+        else:
+            buckets["other"].append(m)
+
+    # Round-robin across buckets so we try flash, flash-lite, pro, and older generations
+    while len(selected) < limit and any(buckets.values()):
+        for key in ("flash", "lite", "pro", "other"):
+            if buckets[key] and len(selected) < limit:
+                selected.append(buckets[key].pop(0))
+
+    return selected
+
+
+def _build_json_mode_contents(
+    contents: List[Any] | str,
+    response_schema: Type[BaseModel],
+) -> List[Any] | str:
+    schema_hint = (
+        "\n\nReturn ONLY valid JSON conforming strictly to this JSON Schema:\n"
+        + json.dumps(response_schema.model_json_schema(), separators=(",", ":"))
+    )
+    if isinstance(contents, str):
+        return contents + schema_hint
+    return [*contents, schema_hint]
+
+
 class GeminiClientWrapper:
     """Thin wrapper around the official google-genai SDK for structured responses."""
 
@@ -177,6 +230,69 @@ class GeminiClientWrapper:
         system_instruction: str | None = None,
         temperature: float = 0.1,
     ) -> Tuple[SchemaT, Dict[str, Any]]:
+        """Generate structured JSON via Gemini, Groq, or automatic Gemini -> Groq failover."""
+        provider = self.settings.llm_provider
+
+        if provider == "groq":
+            return self._generate_with_groq(
+                contents=contents,
+                response_schema=response_schema,
+                system_instruction=system_instruction,
+                temperature=temperature,
+            )
+
+        if provider == "gemini":
+            return self._generate_with_gemini(
+                contents=contents,
+                response_schema=response_schema,
+                system_instruction=system_instruction,
+                temperature=temperature,
+            )
+
+        # "auto" mode: prefer Gemini when configured, fail over to Groq on outage/503/404
+        if self.settings.is_gemini_configured:
+            try:
+                return self._generate_with_gemini(
+                    contents=contents,
+                    response_schema=response_schema,
+                    system_instruction=system_instruction,
+                    temperature=temperature,
+                )
+            except AIServiceError as exc:
+                if self.settings.is_groq_configured:
+                    logger.warning(
+                        "Gemini failed (%s); failing over to Groq LLM '%s'.",
+                        exc.error_code,
+                        self.settings.groq_llm_model,
+                    )
+                    return self._generate_with_groq(
+                        contents=contents,
+                        response_schema=response_schema,
+                        system_instruction=system_instruction,
+                        temperature=temperature,
+                    )
+                raise
+
+        if self.settings.is_groq_configured:
+            return self._generate_with_groq(
+                contents=contents,
+                response_schema=response_schema,
+                system_instruction=system_instruction,
+                temperature=temperature,
+            )
+
+        raise ConfigurationError(
+            "GEMINI_API_KEY is not configured. Set GEMINI_API_KEY or GROQ_API_KEY in .env to run AI analysis."
+        )
+
+    def _generate_with_gemini(
+        self,
+        *,
+        contents: List[Any] | str,
+        response_schema: Type[SchemaT],
+        system_instruction: str | None = None,
+        temperature: float = 0.1,
+    ) -> Tuple[SchemaT, Dict[str, Any]]:
         """Call Gemini generate_content and return (validated_model, usage_meta)."""
         client = self._get_client()
         config: dict[str, Any] = {
@@ -210,11 +326,14 @@ class GeminiClientWrapper:
                     active_model,
                     reason_label,
                 )
-                candidates = [
-                    m for m in self._discover_active_models(client) if m != active_model
-                ]
+                candidates = _select_diverse_candidates(
+                    self._discover_active_models(client),
+                    exclude_model=active_model,
+                    limit=4,
+                )
+                logger.info("Failover candidates selected: %s", candidates)
                 last_exc: Exception = exc
-                for candidate in candidates[:3]:
+                for candidate in candidates:
                     try:
                         logger.info("Failing over Gemini request to model '%s'", candidate)
                         response = self._call_with_transient_retry(
@@ -233,8 +352,41 @@ class GeminiClientWrapper:
                         )
                         break
                     except APIError as retry_exc:
+                        retry_status = getattr(retry_exc, "code", None) or getattr(retry_exc, "status_code", "unknown")
+                        logger.warning(
+                            "Failover model '%s' failed (status=%s).",
+                            candidate,
+                            retry_status,
+                        )
                         last_exc = retry_exc
                         continue
+
+                # If constrained-decoding response_schema hit 503/504 across models,
+                # try plain JSON mode once (still validated strictly by Pydantic locally).
+                if response is None and is_transient:
+                    json_only_config = {
+                        k: v for k, v in config.items() if k != "response_schema"
+                    }
+                    json_contents = _build_json_mode_contents(contents, response_schema)
+                    for json_model in [active_model, *candidates[:2]]:
+                        try:
+                            logger.info(
+                                "Retrying '%s' in plain JSON mode without response_schema...",
+                                json_model,
+                            )
+                            response = self._call_with_transient_retry(
+                                client=client,
+                                model=json_model,
+                                contents=json_contents,
+                                config=json_only_config,
+                                max_retries=0,
+                            )
+                            used_model = json_model
+                            logger.info("Plain JSON mode succeeded on '%s'.", json_model)
+                            break
+                        except APIError as json_exc:
+                            last_exc = json_exc
+                            continue
 
                 if response is None:
                     status_val = getattr(last_exc, "code", None) or getattr(last_exc, "status_code", None)
@@ -251,7 +403,11 @@ class GeminiClientWrapper:
                         ),
                         status_code=502,
                         error_code="GEMINI_MODEL_NOT_FOUND" if is_404 else "GEMINI_API_ERROR",
-                        details={"model": active_model, "status_code": status_val},
+                        details={
+                            "model": active_model,
+                            "status_code": status_val,
+                            "candidates_tried": candidates,
+                        },
                     ) from last_exc
             else:
                 status_val = getattr(exc, "code", None) or getattr(exc, "status_code", "unknown")
@@ -303,6 +459,129 @@ class GeminiClientWrapper:
             logger.warning("Gemini structured output failed schema validation: %s", exc)
             raise AIServiceError(
                 "AI response did not match the expected structured format.",
+                status_code=502,
+                error_code="AI_SCHEMA_VALIDATION_ERROR",
+            ) from exc
+
+    def _generate_with_groq(
+        self,
+        *,
+        contents: List[Any] | str,
+        response_schema: Type[SchemaT],
+        system_instruction: str | None = None,
+        temperature: float = 0.1,
+    ) -> Tuple[SchemaT, Dict[str, Any]]:
+        """Call Groq Chat Completions JSON mode and validate against response_schema."""
+        if not self.settings.is_groq_configured:
+            raise ConfigurationError(
+                "GROQ_API_KEY is not configured. Set a valid key in .env to run Groq analysis.",
+                error_code="GROQ_NOT_CONFIGURED",
+            )
+
+        if isinstance(contents, str):
+            user_text = contents
+        else:
+            user_text = "\n".join(str(part) for part in contents)
+
+        schema_json = json.dumps(response_schema.model_json_schema(), separators=(",", ":"))
+        sys_parts = []
+        if system_instruction:
+            sys_parts.append(system_instruction)
+        sys_parts.append(
+            "You MUST respond with ONLY a single valid JSON object conforming strictly to this JSON Schema "
+            "(include every required field; use [] for empty lists and null for unavailable values):\n"
+            + schema_json
+        )
+        messages = [
+            {"role": "system", "content": "\n\n".join(sys_parts)},
+            {"role": "user", "content": user_text},
+        ]
+
+        groq_client = Groq(api_key=self.settings.groq_api_key)
+        candidate_models = [self.settings.groq_llm_model]
+        if self.settings.groq_llm_model != "llama-3.1-8b-instant":
+            candidate_models.append("llama-3.1-8b-instant")
+
+        response = None
+        used_model = candidate_models[0]
+        last_exc: Optional[Exception] = None
+
+        for model_name in candidate_models:
+            try:
+                response = groq_client.chat.completions.create(
+                    model=model_name,
+                    messages=messages,
+                    response_format={"type": "json_object"},
+                    temperature=temperature,
+                    timeout=30.0,
+                )
+                used_model = model_name
+                break
+            except AuthenticationError as exc:
+                raise AIServiceError(
+                    "Groq API authentication failed. Please verify GROQ_API_KEY.",
+                    status_code=502,
+                    error_code="GROQ_AUTH_ERROR",
+                ) from exc
+            except (RateLimitError, APIStatusError, APIConnectionError) as exc:
+                logger.warning(
+                    "Groq LLM model '%s' failed (%s); trying next if available.",
+                    model_name,
+                    getattr(exc, "status_code", type(exc).__name__),
+                )
+                last_exc = exc
+                continue
+            except Exception as exc:
+                logger.exception("Unexpected error communicating with Groq LLM")
+                raise AIServiceError(
+                    "Unexpected error communicating with Groq AI service.",
+                    status_code=502,
+                    error_code="GROQ_API_ERROR",
+                ) from exc
+
+        if response is None:
+            status_val = getattr(last_exc, "status_code", None)
+            raise AIServiceError(
+                f"Groq AI request failed across models (status={status_val}).",
+                status_code=502,
+                error_code="GROQ_API_ERROR",
+                details={"model": used_model, "status_code": status_val},
+            ) from last_exc
+
+        choices = getattr(response, "choices", None) or []
+        raw_text = ""
+        if choices:
+            msg = getattr(choices[0], "message", None)
+            raw_text = (getattr(msg, "content", "") or "").strip()
+
+        if not raw_text:
+            raise AIServiceError(
+                "Groq AI service returned an empty response.",
+                status_code=502,
+                error_code="AI_EMPTY_RESPONSE",
+            )
+
+        usage_obj = getattr(response, "usage", None)
+        usage_meta = {
+            "model_name": f"groq:{used_model}",
+            "prompt_tokens": int(getattr(usage_obj, "prompt_tokens", 0) or 0)
+            if usage_obj is not None
+            else 0,
+            "output_tokens": int(getattr(usage_obj, "completion_tokens", 0) or 0)
+            if usage_obj is not None
+            else 0,
+            "total_tokens": int(getattr(usage_obj, "total_tokens", 0) or 0)
+            if usage_obj is not None
+            else 0,
+            "has_usage_metadata": usage_obj is not None,
+        }
+
+        try:
+            return response_schema.model_validate_json(raw_text), usage_meta
+        except ValidationError as exc:
+            logger.warning("Groq JSON output failed schema validation: %s", exc)
+            raise AIServiceError(
+                "Groq AI response did not match the expected structured format.",
                 status_code=502,
                 error_code="AI_SCHEMA_VALIDATION_ERROR",
             ) from exc

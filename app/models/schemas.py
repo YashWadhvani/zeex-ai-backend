@@ -88,8 +88,11 @@ class HealthData(BaseModel):
     version: str
     stt_engine: str = Field(default="speech_recognition")
     stt_language: str = Field(default="en-IN")
+    llm_provider: str = Field(default="auto")
     gemini_configured: bool
     gemini_model: str
+    groq_configured: bool = Field(default=False)
+    groq_llm_model: str = Field(default="llama-3.3-70b-versatile")
     database_status: str
     timestamp_utc: datetime
 

@@ -7,6 +7,7 @@ SpeechRecognition>=3.10.0,<4.0.0
 standard-aifc; python_version >= '3.13'
 audioop-lts; python_version >= '3.13'
 imageio-ffmpeg>=0.5.1,<1.0.0
+groq>=0.13.0,<1.0.0
 google-genai>=1.0.0,<2.0.0
 sqlalchemy>=2.0.35,<3.0.0
 python-dotenv>=1.0.1,<2.0.0

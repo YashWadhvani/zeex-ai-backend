@@ -94,7 +94,10 @@ def _build_token_usage_summary(
     in_rate = settings.gemini_input_cost_per_1m_tokens
     out_rate = settings.gemini_output_cost_per_1m_tokens
 
-    if in_rate is not None and out_rate is not None:
+    all_gemini = all(
+        not str(u.get("model_name", "")).startswith("groq:") for u in actual_records
+    )
+    if all_gemini and in_rate is not None and out_rate is not None:
         cost = round(
             (prompt_tokens / 1_000_000.0) * in_rate
             + (output_tokens / 1_000_000.0) * out_rate,
@@ -114,8 +117,8 @@ def _build_token_usage_summary(
         total_tokens=total_tokens,
         estimated_cost_usd=None,
         cost_note=(
-            "Actual Gemini token usage recorded from API response; USD cost is null because "
-            "GEMINI_INPUT_COST_PER_1M_TOKENS / GEMINI_OUTPUT_COST_PER_1M_TOKENS are not configured."
+            "Actual token usage recorded from API response; USD cost is null because "
+            "model-specific USD rates are not configured for the active provider(s)."
         ),
     )
 
