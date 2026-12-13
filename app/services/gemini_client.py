@@ -52,6 +52,19 @@ def _is_transient_error(exc: APIError) -> bool:
     return any(tok in msg for tok in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED"))
 
 
+def _build_model_config(base_config: dict[str, Any], model_name: str) -> dict[str, Any]:
+    """Attach low-latency thinking_config and bounded HTTP timeout for the target Gemini model."""
+    cfg = dict(base_config)
+    cfg["http_options"] = {"timeout": 35_000}
+    lower = model_name.lower()
+
+    if any(tok in lower for tok in ("gemini-3", "gemini-4")):
+        cfg["thinking_config"] = {"thinking_level": "low"}
+    elif "gemini-2.5" in lower:
+        cfg["thinking_config"] = {"thinking_budget": 0 if "flash" in lower else 256}
+    return cfg
+
+
 def _extract_version_tuple(model_name: str) -> Tuple[int, ...]:
     nums = [int(n) for n in re.findall(r"\d+", model_name)]
     return tuple(nums[:3]) if nums else (0,)
@@ -276,21 +289,31 @@ class GeminiClientWrapper:
         model: str,
         contents: List[Any] | str,
         config: dict[str, Any],
-        max_retries: int = 2,
+        max_retries: int = 1,
     ) -> Any:
+        effective_config = _build_model_config(config, model)
         for attempt in range(max_retries + 1):
             try:
                 return client.models.generate_content(
                     model=model,
                     contents=contents,
-                    config=config,
+                    config=effective_config,
                 )
             except APIError as exc:
+                code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+                if code == 400 and "thinking_config" in effective_config and "thinking" in str(exc).lower():
+                    effective_config = dict(effective_config)
+                    effective_config.pop("thinking_config", None)
+                    return client.models.generate_content(
+                        model=model,
+                        contents=contents,
+                        config=effective_config,
+                    )
                 if _is_transient_error(exc) and attempt < max_retries:
-                    delay = float(attempt + 1)
+                    delay = 0.8 * (attempt + 1)
                     logger.warning(
                         "Transient Gemini error (%s) on model '%s'; retrying in %.1fs...",
-                        getattr(exc, "code", None) or getattr(exc, "status_code", "transient"),
+                        code or "transient",
                         model,
                         delay,
                     )

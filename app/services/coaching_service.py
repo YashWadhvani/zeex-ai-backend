@@ -91,12 +91,28 @@ class CoachingService:
         visit_id: Optional[str] = None,
     ) -> Tuple[CoachingData, Dict[str, Any]]:
         """Generate grounded coaching and return (CoachingData, gemini_usage_meta)."""
+        compact_transcript = {
+            "primary_language": transcript.primary_language,
+            "needs_human_review": transcript.needs_human_review,
+            "full_transcript": transcript.full_transcript,
+        }
+        compact_checklist = {
+            "summary": checklist.summary.model_dump(),
+            "gaps": [
+                {
+                    "activity_id": g.activity_id,
+                    "name": g.name,
+                    "status": g.status.value,
+                    "evidence": g.evidence,
+                    "rationale": g.rationale,
+                }
+                for g in checklist.gaps
+            ],
+        }
         prompt = build_coaching_prompt(
-            transcript_payload=transcript.model_dump(
-                exclude={"visit_id", "audio_filename", "audio_format"}
-            ),
+            transcript_payload=compact_transcript,
             intelligence_payload=intelligence.model_dump(),
-            checklist_result_payload=checklist.model_dump(exclude={"visit_id"}),
+            checklist_result_payload=compact_checklist,
         )
 
         ai_response, usage_meta = self.gemini_client.generate_structured_with_meta(

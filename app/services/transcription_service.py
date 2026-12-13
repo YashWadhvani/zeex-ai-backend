@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
 
 import speech_recognition as sr
@@ -121,7 +122,12 @@ class TranscriptionService:
         recognizer: Optional[sr.Recognizer] = None,
     ) -> None:
         self.settings = settings or get_settings()
-        self._recognizer = recognizer or sr.Recognizer()
+        self._has_injected_recognizer = recognizer is not None
+        if recognizer is not None:
+            self._recognizer = recognizer
+        else:
+            self._recognizer = sr.Recognizer()
+            self._recognizer.operation_timeout = 20
         self.last_usage_meta: Dict[str, Any] = {}
 
     @property
@@ -246,7 +252,7 @@ class TranscriptionService:
         total_duration: Optional[float],
     ) -> List[TranscriptSegment]:
         chunk_seconds = float(self.settings.stt_chunk_seconds)
-        segments: List[TranscriptSegment] = []
+        chunks: List[Tuple[Optional[str], Optional[str], sr.AudioData]] = []
 
         with sr.AudioFile(wav_path) as source:
             offset = 0.0
@@ -262,35 +268,57 @@ class TranscriptionService:
                     if total_duration is not None
                     else offset + chunk_seconds
                 )
-                start_ts = _format_mm_ss(offset)
-                end_ts = _format_mm_ss(chunk_end)
-
-                text, confidence, is_uncertain, uncertainty_reason = (
-                    self._recognize_chunk(audio_data)
-                )
-
-                segments.append(
-                    TranscriptSegment(
-                        speaker=SpeakerRole.UNKNOWN,
-                        speaker_confidence_note=None,
-                        start_timestamp=start_ts,
-                        end_timestamp=end_ts,
-                        text=text,
-                        is_uncertain=is_uncertain,
-                        confidence_score=confidence,
-                        uncertainty_reason=uncertainty_reason,
-                    )
+                chunks.append(
+                    (_format_mm_ss(offset), _format_mm_ss(chunk_end), audio_data)
                 )
                 offset += chunk_seconds
+
+        if not chunks:
+            return []
+
+        if self._has_injected_recognizer or len(chunks) == 1:
+            recognized = [
+                self._recognize_chunk(chunk_audio, recognizer=self._recognizer)
+                for _, _, chunk_audio in chunks
+            ]
+        else:
+            def _worker(chunk_audio: sr.AudioData) -> Tuple[str, Optional[float], bool, Optional[str]]:
+                worker_rec = sr.Recognizer()
+                worker_rec.operation_timeout = 20
+                return self._recognize_chunk(chunk_audio, recognizer=worker_rec)
+
+            max_workers = min(4, len(chunks))
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                recognized = list(executor.map(_worker, [c[2] for c in chunks]))
+
+        segments: List[TranscriptSegment] = []
+        for (start_ts, end_ts, _), (text, confidence, is_uncertain, uncertainty_reason) in zip(
+            chunks, recognized
+        ):
+            segments.append(
+                TranscriptSegment(
+                    speaker=SpeakerRole.UNKNOWN,
+                    speaker_confidence_note=None,
+                    start_timestamp=start_ts,
+                    end_timestamp=end_ts,
+                    text=text,
+                    is_uncertain=is_uncertain,
+                    confidence_score=confidence,
+                    uncertainty_reason=uncertainty_reason,
+                )
+            )
 
         return segments
 
     def _recognize_chunk(
         self,
         audio_data: sr.AudioData,
+        *,
+        recognizer: Optional[sr.Recognizer] = None,
     ) -> Tuple[str, Optional[float], bool, Optional[str]]:
+        active_rec = recognizer or self._recognizer
         try:
-            raw = self._recognizer.recognize_google(
+            raw = active_rec.recognize_google(
                 audio_data,
                 language=self.settings.stt_language,
                 show_all=True,

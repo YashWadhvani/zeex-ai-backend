@@ -324,6 +324,53 @@ def test_gemini_retries_transient_503_and_succeeds(monkeypatch: pytest.MonkeyPat
     assert attempts["count"] == 2
 
 
+def test_gemini_config_applies_low_latency_thinking_settings() -> None:
+    from app.services.gemini_client import _build_model_config
+
+    cfg_25 = _build_model_config({"temperature": 0.1}, "gemini-2.5-flash")
+    assert cfg_25["thinking_config"] == {"thinking_budget": 0}
+    assert cfg_25["http_options"] == {"timeout": 35_000}
+
+    cfg_36 = _build_model_config({"temperature": 0.1}, "gemini-3.6-flash")
+    assert cfg_36["thinking_config"] == {"thinking_level": "low"}
+
+
+def test_speech_recognition_parallel_chunks_preserve_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeParallelRecognizer:
+        def __init__(self) -> None:
+            self.operation_timeout = None
+
+        def recognize_google(self, audio_data, language: str = "en-IN", show_all: bool = True):
+            # Distinguish chunk by first frame byte value
+            tag = audio_data.frame_data[0]
+            return {"alternative": [{"transcript": f"chunk-{tag}", "confidence": 0.9}]}
+
+    def _fake_record(self, source, duration=None):
+        idx = getattr(source, "_idx", 0)
+        source._idx = idx + 1
+        return sr.AudioData(bytes([idx + 1, 0]) * 400, 8000, 2)
+
+    monkeypatch.setattr(sr.Recognizer, "record", _fake_record)
+    monkeypatch.setattr("app.services.transcription_service.sr.Recognizer", FakeParallelRecognizer)
+
+    settings = Settings(stt_language="en-IN", stt_chunk_seconds=5)
+    service = TranscriptionService(settings=settings)
+    wav_bytes = make_valid_wav_bytes(duration_ms=11_000)  # 3 chunks: 0-5, 5-10, 10-11
+    audio = ValidatedAudio(
+        filename="parallel.wav",
+        audio_format="wav",
+        mime_type="audio/wav",
+        size_bytes=len(wav_bytes),
+        content=wav_bytes,
+    )
+
+    result = service.transcribe(audio)
+    assert [seg.text for seg in result.segments] == ["chunk-1", "chunk-2", "chunk-3"]
+    assert [seg.start_timestamp for seg in result.segments] == ["00:00", "00:05", "00:10"]
+
+
 @pytest.mark.skipif(
     not os.getenv("GEMINI_API_KEY")
     or os.getenv("GEMINI_API_KEY") == "your_gemini_api_key_here"
