@@ -39,6 +39,7 @@ tests/
   test_visits_api.py
   test_gemini_integration.py
   test_coaching_grounding.py
+  test_mock_call_02_regression.py
 ```
 
 ---

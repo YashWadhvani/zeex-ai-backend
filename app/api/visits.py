@@ -184,10 +184,17 @@ async def analyze_visit(
     t_analysis_start = time.perf_counter()
     analysis_usage: Dict[str, Any] = {}
     if hasattr(ai_analysis_service, "analyze_conversation_with_usage"):
-        ai_analysis, analysis_usage = ai_analysis_service.analyze_conversation_with_usage(
-            transcript=transcript,
-            checklist_activities=checklist_service.activities,
-        )
+        try:
+            ai_analysis, analysis_usage = ai_analysis_service.analyze_conversation_with_usage(
+                transcript=transcript,
+                checklist_activities=checklist_service.activities,
+                include_coaching=True,
+            )
+        except TypeError:
+            ai_analysis, analysis_usage = ai_analysis_service.analyze_conversation_with_usage(
+                transcript=transcript,
+                checklist_activities=checklist_service.activities,
+            )
     else:
         ai_analysis = ai_analysis_service.analyze_conversation(
             transcript=transcript,
@@ -203,12 +210,22 @@ async def analyze_visit(
     checklist_result = checklist_service.evaluate(
         ai_analysis.checklist_assessments,
         visit_id=visit_id,
+        transcript_needs_review=enriched_transcript.needs_human_review,
     )
     t_checklist_seconds = round(time.perf_counter() - t_checklist_start, 4)
 
     t_coaching_start = time.perf_counter()
     coaching_usage: Dict[str, Any] = {}
-    if hasattr(coaching_service, "generate_coaching_with_usage"):
+    draft_coaching = getattr(ai_analysis, "draft_coaching", None)
+    if draft_coaching is not None and hasattr(coaching_service, "finalize_from_draft"):
+        coaching_result = coaching_service.finalize_from_draft(
+            draft_coaching=draft_coaching,
+            transcript=enriched_transcript,
+            intelligence=ai_analysis.conversation_intelligence,
+            checklist=checklist_result,
+            visit_id=visit_id,
+        )
+    elif hasattr(coaching_service, "generate_coaching_with_usage"):
         coaching_result, coaching_usage = coaching_service.generate_coaching_with_usage(
             transcript=enriched_transcript,
             intelligence=ai_analysis.conversation_intelligence,

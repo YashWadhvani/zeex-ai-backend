@@ -1,12 +1,17 @@
-"""Gemini structured conversation intelligence, speaker attribution, and checklist evidence extraction."""
+"""Structured conversation intelligence, speaker attribution, and checklist evidence extraction."""
 
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.core.prompts import build_conversation_analysis_prompt
 from app.models.schemas import (
     ChecklistStatus,
+    CombinedVisitAnalysisResponse,
+    ConversationIntelligenceData,
     GeminiChecklistAssessment,
     GeminiConversationAnalysisResponse,
+    InformationType,
+    InsightItem,
     InternalChecklistSubstatus,
     SegmentSpeakerAttribution,
     SpeakerRole,
@@ -15,9 +20,22 @@ from app.models.schemas import (
 )
 from app.services.gemini_client import GeminiClientWrapper
 
+ORDER_PROPOSAL_PATTERN = re.compile(
+    r"\b(?:send|deliver|dispatch|book|supply|order|bring)\b.*\b(?:\d+|one|two|three|four|five|six|ten|dozen)\b.*\b(?:box(?:es)?|packs?|strips?|bottles?|pieces?|units?|\d+\s*(?:g|gm|ml|mg))\b",
+    re.IGNORECASE,
+)
+DELIVERY_COMMITMENT_PATTERN = re.compile(
+    r"\b(?:tomorrow|today|morning|evening|this week|dispatch|deliver(?:y)?|send\s+(?:it|them|two|one|\d+))\b",
+    re.IGNORECASE,
+)
+NUMBER_PATTERN = re.compile(r"\b\d+(?:\.\d+)?\b")
+UNCERTAIN_NOTE = (
+    "Extracted from or overlapping a low-confidence transcript segment; verify product names and quantities before treating as verified fact."
+)
+
 
 class AIAnalysisService:
-    """Analyzes transcripts via Gemini for speaker roles, 14 intelligence areas, and checklist classifications."""
+    """Analyzes transcripts via LLM for speaker roles, 14 intelligence areas, and checklist classifications."""
 
     def __init__(self, gemini_client: Optional[GeminiClientWrapper] = None) -> None:
         self.gemini_client = gemini_client or GeminiClientWrapper()
@@ -35,8 +53,10 @@ class AIAnalysisService:
         self,
         transcript: TranscriptData,
         checklist_activities: List[Dict[str, Any]],
+        *,
+        include_coaching: bool = False,
     ) -> Tuple[GeminiConversationAnalysisResponse, Dict[str, Any]]:
-        """Analyze transcript and return (analysis_response, gemini_usage_meta)."""
+        """Analyze transcript and return (analysis_response, usage_meta)."""
         indexed_segments = [
             {
                 "segment_index": idx,
@@ -73,22 +93,49 @@ class AIAnalysisService:
         prompt = build_conversation_analysis_prompt(
             transcript_payload=transcript_payload,
             checklist_activities=compact_activities,
+            include_coaching=include_coaching,
+        )
+
+        schema_cls = (
+            CombinedVisitAnalysisResponse
+            if include_coaching
+            else GeminiConversationAnalysisResponse
         )
 
         raw_result, usage_meta = self.gemini_client.generate_structured_with_meta(
             contents=prompt,
-            response_schema=GeminiConversationAnalysisResponse,
+            response_schema=schema_cls,
             temperature=0.1,
         )
 
-        normalized_assessments = self._normalize_assessments(
-            raw_result.checklist_assessments,
-            checklist_activities,
+        safe_intelligence = self._annotate_uncertain_intelligence(
+            raw_result.conversation_intelligence,
+            transcript,
         )
+        safe_intelligence, normalized_assessments = self._enforce_order_replenishment_detection(
+            transcript=transcript,
+            intelligence=safe_intelligence,
+            assessments=self._normalize_assessments(
+                raw_result.checklist_assessments,
+                checklist_activities,
+            ),
+        )
+
+        if include_coaching and isinstance(raw_result, CombinedVisitAnalysisResponse):
+            return (
+                CombinedVisitAnalysisResponse(
+                    speaker_attributions=raw_result.speaker_attributions,
+                    conversation_intelligence=safe_intelligence,
+                    checklist_assessments=normalized_assessments,
+                    draft_coaching=raw_result.draft_coaching,
+                ),
+                usage_meta,
+            )
+
         return (
             GeminiConversationAnalysisResponse(
                 speaker_attributions=raw_result.speaker_attributions,
-                conversation_intelligence=raw_result.conversation_intelligence,
+                conversation_intelligence=safe_intelligence,
                 checklist_assessments=normalized_assessments,
             ),
             usage_meta,
@@ -145,6 +192,193 @@ class AIAnalysisService:
                 "full_transcript": "\n".join(lines),
             }
         )
+
+    @staticmethod
+    def _annotate_uncertain_intelligence(
+        intelligence: ConversationIntelligenceData,
+        transcript: TranscriptData,
+    ) -> ConversationIntelligenceData:
+        """Ensure uncertain transcript segments/quantities are never presented as verified facts."""
+        uncertain_segments = [seg for seg in transcript.segments if seg.is_uncertain]
+        if not uncertain_segments:
+            return intelligence
+
+        uncertain_texts = [seg.text.lower() for seg in uncertain_segments if seg.text]
+        uncertain_numbers = {
+            num for txt in uncertain_texts for num in NUMBER_PATTERN.findall(txt)
+        }
+        uncertain_timestamps = {
+            seg.start_timestamp for seg in uncertain_segments if seg.start_timestamp
+        }
+
+        def _overlaps_uncertain(text_blobs: List[Optional[str]]) -> bool:
+            combined = " ".join(b for b in text_blobs if b).lower()
+            if not combined:
+                return False
+            if any(ts and f"[{ts}]" in combined for ts in uncertain_timestamps):
+                return True
+            if any(
+                num in uncertain_numbers for num in NUMBER_PATTERN.findall(combined)
+            ):
+                return True
+            for utext in uncertain_texts:
+                tokens = [t for t in re.findall(r"[a-z0-9]+", utext) if len(t) >= 4]
+                if len(tokens) >= 2 and sum(1 for t in tokens if t in combined) >= 2:
+                    return True
+            return False
+
+        updated_data: Dict[str, Any] = {}
+        for field_name in ConversationIntelligenceData.model_fields:
+            items = getattr(intelligence, field_name)
+            if field_name == "questions_asked":
+                new_qas = []
+                for qa in items:
+                    if _overlaps_uncertain([qa.question, qa.retailer_response, qa.timestamp]):
+                        new_qas.append(
+                            qa.model_copy(update={"information_type": InformationType.INFERRED})
+                        )
+                    else:
+                        new_qas.append(qa)
+                updated_data[field_name] = new_qas
+                continue
+
+            new_items: List[InsightItem] = []
+            for item in items:
+                if _overlaps_uncertain([item.summary, item.evidence]):
+                    existing_note = (item.confidence_note or "").strip()
+                    note = (
+                        f"{existing_note} {UNCERTAIN_NOTE}".strip()
+                        if existing_note and UNCERTAIN_NOTE not in existing_note
+                        else (existing_note or UNCERTAIN_NOTE)
+                    )
+                    new_items.append(
+                        item.model_copy(
+                            update={
+                                "information_type": InformationType.INFERRED,
+                                "confidence_note": note,
+                            }
+                        )
+                    )
+                else:
+                    new_items.append(item)
+            updated_data[field_name] = new_items
+
+        return ConversationIntelligenceData(**updated_data)
+
+    @staticmethod
+    def _enforce_order_replenishment_detection(
+        *,
+        transcript: TranscriptData,
+        intelligence: ConversationIntelligenceData,
+        assessments: List[GeminiChecklistAssessment],
+    ) -> Tuple[ConversationIntelligenceData, List[GeminiChecklistAssessment]]:
+        """Ensure explicit order/delivery proposals (e.g. 'send two boxes of 30g' + 'tomorrow morning') are never missed."""
+        full_text = transcript.full_transcript or ""
+        matching_quotes: List[str] = []
+        has_proposal = False
+        has_delivery = False
+
+        for seg in transcript.segments:
+            seg_text = (seg.text or "").strip()
+            if not seg_text:
+                continue
+            ts = f"[{seg.start_timestamp}] " if seg.start_timestamp else ""
+            if ORDER_PROPOSAL_PATTERN.search(seg_text):
+                has_proposal = True
+                matching_quotes.append(f"{ts}{seg_text}")
+            if DELIVERY_COMMITMENT_PATTERN.search(seg_text):
+                has_delivery = True
+                quote = f"{ts}{seg_text}"
+                if quote not in matching_quotes:
+                    matching_quotes.append(quote)
+
+        if not has_proposal and ORDER_PROPOSAL_PATTERN.search(full_text):
+            has_proposal = True
+        if not has_delivery and DELIVERY_COMMITMENT_PATTERN.search(full_text):
+            has_delivery = True
+
+        # Update intelligence if order/delivery was explicitly present in transcript but omitted
+        new_orders = list(intelligence.order_replenishment_opportunities)
+        new_commitments = list(intelligence.commitments)
+        evidence_quote = " / ".join(matching_quotes[:2]) if matching_quotes else None
+
+        if (has_proposal or has_delivery) and not new_orders and evidence_quote:
+            is_uncertain_order = any(
+                seg.is_uncertain and (
+                    ORDER_PROPOSAL_PATTERN.search(seg.text or "")
+                    or DELIVERY_COMMITMENT_PATTERN.search(seg.text or "")
+                )
+                for seg in transcript.segments
+            )
+            new_orders.append(
+                InsightItem(
+                    summary="Order/replenishment proposal and delivery discussion identified in conversation.",
+                    information_type=(
+                        InformationType.INFERRED
+                        if is_uncertain_order
+                        else InformationType.EXPLICITLY_STATED
+                    ),
+                    evidence=evidence_quote,
+                    confidence_note=UNCERTAIN_NOTE if is_uncertain_order else None,
+                )
+            )
+
+        if has_delivery and not new_commitments and evidence_quote:
+            new_commitments.append(
+                InsightItem(
+                    summary="Delivery commitment discussed in conversation.",
+                    information_type=InformationType.EXPLICITLY_STATED,
+                    evidence=evidence_quote,
+                )
+            )
+
+        updated_intelligence = intelligence.model_copy(
+            update={
+                "order_replenishment_opportunities": new_orders,
+                "commitments": new_commitments,
+            }
+        )
+
+        # Ensure checklist does not wrongly mark order_replenishment_opportunities as MISSED
+        updated_assessments: List[GeminiChecklistAssessment] = []
+        for item in assessments:
+            if item.activity_id == "order_replenishment_opportunities" and (
+                item.status == ChecklistStatus.MISSED
+                or (
+                    item.status == ChecklistStatus.NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE
+                    and item.internal_substatus != InternalChecklistSubstatus.INSUFFICIENT_EVIDENCE
+                )
+            ):
+                if has_proposal and has_delivery and evidence_quote:
+                    updated_assessments.append(
+                        GeminiChecklistAssessment(
+                            activity_id="order_replenishment_opportunities",
+                            status=ChecklistStatus.COVERED_AND_ANSWERED,
+                            internal_substatus=InternalChecklistSubstatus.COVERED_AND_ANSWERED,
+                            evidence=evidence_quote,
+                            rationale=(
+                                "Conversation includes an order/replenishment proposal with quantities and a delivery commitment."
+                            ),
+                        )
+                    )
+                    continue
+                elif (has_proposal or new_orders) and (evidence_quote or new_orders[0].evidence):
+                    ev = evidence_quote or new_orders[0].evidence
+                    updated_assessments.append(
+                        GeminiChecklistAssessment(
+                            activity_id="order_replenishment_opportunities",
+                            status=ChecklistStatus.DISCUSSED_BUT_INCOMPLETE,
+                            internal_substatus=InternalChecklistSubstatus.DISCUSSED_BUT_INCOMPLETE,
+                            evidence=ev,
+                            rationale=(
+                                "Replenishment/order was proposed without a fully confirmed closing commitment."
+                            ),
+                        )
+                    )
+                    continue
+            updated_assessments.append(item)
+
+        return updated_intelligence, updated_assessments
 
     @staticmethod
     def _normalize_assessments(

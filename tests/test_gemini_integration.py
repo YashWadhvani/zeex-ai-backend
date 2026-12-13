@@ -11,8 +11,13 @@ from app.core.config import Settings
 from app.core.exceptions import AIServiceError, ConfigurationError
 from app.models.schemas import (
     ChecklistStatus,
+    CoachingPriority,
+    CoachingStrength,
+    CombinedVisitAnalysisResponse,
     ConversationIntelligenceData,
     GeminiChecklistAssessment,
+    GeminiCoachingRecommendation,
+    GeminiCoachingResponse,
     GeminiConversationAnalysisResponse,
     SegmentSpeakerAttribution,
     SpeakerRole,
@@ -597,6 +602,103 @@ def test_groq_normalizes_nested_checklist_and_retries_missing_field(
     assert len(parsed.checklist_assessments) == 1
     assert meta["total_tokens"] == 330
     assert mock_groq_client.chat.completions.create.call_count == 2
+
+
+def test_single_groq_call_handles_analysis_and_coaching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.coaching_service import CoachingService
+
+    combined_payload = CombinedVisitAnalysisResponse(
+        speaker_attributions=[
+            SegmentSpeakerAttribution(segment_index=0, speaker=SpeakerRole.REPRESENTATIVE)
+        ],
+        conversation_intelligence=ConversationIntelligenceData(),
+        checklist_assessments=[
+            GeminiChecklistAssessment(
+                activity_id="stock_availability",
+                status=ChecklistStatus.COVERED_AND_ANSWERED,
+                evidence="[00:02] Checking stock now.",
+                rationale="Stock checked.",
+            )
+        ],
+        draft_coaching=GeminiCoachingResponse(
+            coaching_summary="Checked stock well; missed remaining discovery.",
+            strengths=[
+                CoachingStrength(
+                    activity_id="stock_availability",
+                    behavior="Checked shelf stock directly.",
+                    evidence="[00:02] Checking stock now.",
+                    impact="Surfaced replenishment needs.",
+                )
+            ],
+            recommendations=[
+                GeminiCoachingRecommendation(
+                    priority=CoachingPriority.HIGH,
+                    activity_id="competitor_activity",
+                    identified_gap="Missed competitor check.",
+                    evidence="No competitor discussion.",
+                    recommended_action="Ask about competing brands.",
+                    reason="Protects shelf share.",
+                    suggested_question="Which competing brands are moving well?",
+                )
+            ],
+        ),
+    ).model_dump_json()
+
+    mock_groq_client = MagicMock()
+    mock_groq_client.chat.completions.create.return_value = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=combined_payload))],
+        usage=SimpleNamespace(prompt_tokens=300, completion_tokens=150, total_tokens=450),
+    )
+    monkeypatch.setattr("app.services.gemini_client.Groq", lambda api_key: mock_groq_client)
+
+    wrapper = GeminiClientWrapper(
+        settings=Settings(
+            llm_provider="groq",
+            groq_api_key="gsk_single_call",
+            groq_llm_model="llama-3.3-70b-versatile",
+        )
+    )
+    ai_svc = AIAnalysisService(gemini_client=wrapper)
+    checklist_svc = ChecklistService()
+    coaching_svc = CoachingService(gemini_client=wrapper)
+
+    transcript = TranscriptData(
+        primary_language="English",
+        speaker_identification_feasible=False,
+        timestamps_preserved=True,
+        segments=[
+            TranscriptSegment(
+                speaker=SpeakerRole.UNKNOWN,
+                start_timestamp="00:02",
+                end_timestamp="00:05",
+                text="Checking stock now.",
+            )
+        ],
+        full_transcript="[00:02] Checking stock now.",
+    )
+
+    analysis, usage = ai_svc.analyze_conversation_with_usage(
+        transcript=transcript,
+        checklist_activities=checklist_svc.activities,
+        include_coaching=True,
+    )
+    checklist = checklist_svc.evaluate(analysis.checklist_assessments, visit_id="v-single")
+    coaching = coaching_svc.finalize_from_draft(
+        draft_coaching=analysis.draft_coaching,  # type: ignore[arg-type]
+        transcript=transcript,
+        intelligence=analysis.conversation_intelligence,
+        checklist=checklist,
+        visit_id="v-single",
+    )
+
+    # Exactly 1 Groq chat completion call and 0 GET /models calls
+    assert mock_groq_client.models.list.call_count == 0
+    assert mock_groq_client.chat.completions.create.call_count == 1
+    assert usage["total_tokens"] == 450
+    assert len(coaching.strengths) == 1
+    assert coaching.total_recommendations >= 1
 
 
 def test_speech_recognition_parallel_chunks_preserve_order(

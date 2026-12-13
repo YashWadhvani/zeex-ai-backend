@@ -567,10 +567,9 @@ class GeminiClientWrapper:
         ]
 
         groq_client = Groq(api_key=self.settings.groq_api_key)
-        candidate_models = self._discover_groq_models(
-            groq_client,
-            self.settings.groq_llm_model,
-        )
+        candidate_models = [self.settings.groq_llm_model]
+        if self.settings.groq_llm_model != "llama-3.1-8b-instant":
+            candidate_models.append("llama-3.1-8b-instant")
 
         response = None
         used_model = candidate_models[0]
@@ -747,6 +746,14 @@ class GeminiClientWrapper:
                     data["checklist_assessments"] = ci.pop("checklist_assessments")
                 elif "checklist" in ci:
                     data["checklist_assessments"] = ci.pop("checklist")
+
+            # Lift 'coaching' alias to 'draft_coaching' when present
+            if (
+                "draft_coaching" in response_schema.model_fields
+                and "draft_coaching" not in data
+                and isinstance(data.get("coaching"), dict)
+            ):
+                data["draft_coaching"] = data.pop("coaching")
 
             # Coerce null lists inside conversation_intelligence to []
             if isinstance(ci, dict):

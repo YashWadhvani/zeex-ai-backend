@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -35,6 +36,12 @@ LANGUAGE_PREFIX_MAP: Dict[str, str] = {
     "de": "German",
     "ar": "Arabic",
 }
+
+
+QUANTITY_OR_UNIT_PATTERN = re.compile(
+    r"\b\d+\s*(?:ml|mg|gm|g|kg|l|boxes?|strips?|packs?|bottles?|pieces?|pcs|tablets?|capsules?)?\b",
+    re.IGNORECASE,
+)
 
 
 def _format_mm_ss(seconds: Optional[float]) -> Optional[str]:
@@ -366,13 +373,22 @@ class TranscriptionService:
             if isinstance(raw_conf, (int, float))
             else None
         )
+        has_quantities = bool(QUANTITY_OR_UNIT_PATTERN.search(text))
 
         if confidence is not None and confidence < 0.70:
             return (
                 text,
                 confidence,
                 True,
-                f"Low SpeechRecognition confidence ({confidence:.2f}); verify product names and quantities.",
+                f"Low SpeechRecognition confidence ({confidence:.2f}); verify product names, quantities, and timestamp window.",
+            )
+        if has_quantities and (confidence is None or confidence < 0.78):
+            conf_label = f"{confidence:.2f}" if confidence is not None else "unavailable"
+            return (
+                text,
+                confidence,
+                True,
+                f"Segment contains product quantities/numbers with STT confidence ({conf_label}); human verification required.",
             )
         return text, confidence, False, None
 

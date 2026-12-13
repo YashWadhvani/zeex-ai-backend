@@ -19,7 +19,7 @@
       "order": 2,
       "name": "Current demand",
       "description": "Did the sales representative explore current customer/patient demand, seasonal trends, or prescription velocity?",
-      "evaluation_criteria": "Marked COVERED_AND_ANSWERED if customer/patient demand drivers or trends were discussed with retailer input. DISCUSSED_BUT_INCOMPLETE if mentioned superficially. MISSED if absent."
+      "evaluation_criteria": "Marked COVERED_AND_ANSWERED if customer/patient demand drivers, seasonal trends, or prescription velocity were discussed with retailer input. Do NOT mark COVERED_AND_ANSWERED based solely on monthly sell-through counts (that belongs to product_movement). DISCUSSED_BUT_INCOMPLETE if mentioned superficially. MISSED if absent."
     },
     {
       "id": "stock_availability",
@@ -54,7 +54,7 @@
       "order": 7,
       "name": "Promotional schemes",
       "description": "Did the sales representative communicate active promotional schemes, bonus/free-goods offers, trade discounts, or display incentives?",
-      "evaluation_criteria": "Marked COVERED_AND_ANSWERED if applicable trade schemes/offers were clearly explained and acknowledged. DISCUSSED_BUT_INCOMPLETE if mentioned without details. MISSED if not communicated."
+      "evaluation_criteria": "Marked COVERED_AND_ANSWERED ONLY if the representative communicated a specific active scheme, discount, or bonus offer supported by the conversation. Asking whether a scheme exists without communicating an actual scheme is DISCUSSED_BUT_INCOMPLETE or MISSED, never COVERED_AND_ANSWERED."
     },
     {
       "id": "product_movement",
@@ -75,7 +75,7 @@
       "order": 10,
       "name": "Order/replenishment opportunities",
       "description": "Did the sales representative identify and attempt to close an order, restock quantity, or concrete replenishment commitment?",
-      "evaluation_criteria": "Marked COVERED_AND_ANSWERED if a clear replenishment/order opportunity was pursued with a concrete outcome or commitment. DISCUSSED_BUT_INCOMPLETE if ordering was hinted at without quantities or next step. MISSED if no order/replenishment attempt was made."
+      "evaluation_criteria": "Marked COVERED_AND_ANSWERED if a replenishment/order proposal with quantities (e.g. sending specific boxes/packs) and/or a concrete delivery/booking commitment (e.g. tomorrow morning) occurred. DISCUSSED_BUT_INCOMPLETE if ordering was hinted at without quantities or commitment. MISSED if no order/replenishment attempt was made."
     }
   ]
 }

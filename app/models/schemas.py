@@ -333,6 +333,22 @@ class ChecklistScoringSummary(BaseModel):
     incomplete_count: int
     missed_count: int
     not_applicable_count: int
+    insufficient_evidence_count: int = Field(
+        default=0,
+        description="Count of items internally classified as INSUFFICIENT_EVIDENCE.",
+    )
+    is_provisional_score: bool = Field(
+        default=False,
+        description="True when insufficient evidence materially affects the score denominator.",
+    )
+    requires_human_review: bool = Field(
+        default=False,
+        description="True when provisional score or transcript uncertainty requires human review.",
+    )
+    score_status_note: Optional[str] = Field(
+        default=None,
+        description="Explanation when score is provisional due to insufficient evidence.",
+    )
     scoring_formula: str = Field(
         default="Visit Score = (Earned Points / Applicable Checklist Points) * 100"
     )
@@ -373,12 +389,35 @@ class GeminiCoachingRecommendation(BaseModel):
     )
 
 
+class CoachingStrength(BaseModel):
+    activity_id: Optional[str] = Field(
+        default=None,
+        description="Checklist activity_id demonstrated well, or null.",
+    )
+    behavior: str = Field(..., description="Observed effective representative behavior.")
+    evidence: str = Field(..., description="Verbatim transcript quote supporting the strength.")
+    impact: str = Field(..., description="Why this behavior helped the visit.")
+
+
 class GeminiCoachingResponse(BaseModel):
     coaching_summary: str = Field(
         ...,
-        description="Brief executive coaching summary for the visit.",
+        description="Brief executive coaching summary covering strengths and gaps.",
+    )
+    strengths: List[CoachingStrength] = Field(
+        default_factory=list,
+        description="Successful representative behaviors grounded in transcript evidence.",
     )
     recommendations: List[GeminiCoachingRecommendation] = Field(default_factory=list)
+
+
+class CombinedVisitAnalysisResponse(GeminiConversationAnalysisResponse):
+    """Single-call structured output combining intelligence, checklist, and draft coaching."""
+
+    draft_coaching: Optional[GeminiCoachingResponse] = Field(
+        default=None,
+        description="Grounded coaching summary, strengths, and recommendations for missed/incomplete items.",
+    )
 
 
 class CoachingRecommendation(GeminiCoachingRecommendation):
@@ -394,6 +433,7 @@ class CoachingRecommendation(GeminiCoachingRecommendation):
 class CoachingData(BaseModel):
     visit_id: Optional[str] = None
     coaching_summary: str
+    strengths: List[CoachingStrength] = Field(default_factory=list)
     total_recommendations: int
     high_priority_count: int
     medium_priority_count: int

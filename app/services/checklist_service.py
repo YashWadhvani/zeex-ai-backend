@@ -25,6 +25,27 @@ STATUS_POINTS: Dict[ChecklistStatus, Optional[float]] = {
 
 EMPTY_EVIDENCE_MARKERS = {"", "none", "null", "n/a", "na", "unavailable"}
 
+# Only activities like 'objections' can legitimately be NOT_APPLICABLE when none arose;
+# omitted standard sales call activities must be classified as MISSED.
+GENUINELY_NOT_APPLICABLE_ACTIVITIES = {"objections"}
+
+SCHEME_QUESTION_ONLY_PATTERN = re.compile(
+    r"\b(?:is there|any|do you have|are there)\b.*\b(?:scheme|offer|discount|promo)\b",
+    re.IGNORECASE,
+)
+SCHEME_DETAIL_PATTERN = re.compile(
+    r"(?:\b\d+\s*\+\s*\d+\b|\b\d+\s*%|\bbonus\b|\bfree\b|\bslab\b|\btrade discount\b|\boffer on\b|\bscheme on\b|\bwe have\b.*\bscheme\b)",
+    re.IGNORECASE,
+)
+DEMAND_DRIVER_PATTERN = re.compile(
+    r"\b(?:patient|customer|prescription|doctor|clinic|season|seasonal|winter|summer|monsoon|footfall|walk-in|demand driver)\b",
+    re.IGNORECASE,
+)
+MOVEMENT_ONLY_PATTERN = re.compile(
+    r"\b(?:pieces|boxes|strips|units|month|monthly|week|weekly|fast[- ]moving|slow[- ]moving|sell[- ]through|selling)\b",
+    re.IGNORECASE,
+)
+
 
 def _normalize_evidence_key(evidence: str) -> str:
     """Normalize evidence string to detect identical quote reuse across activities."""
@@ -60,6 +81,7 @@ class ChecklistService:
         assessments: List[GeminiChecklistAssessment],
         *,
         visit_id: Optional[str] = None,
+        transcript_needs_review: bool = False,
     ) -> ChecklistEvaluationData:
         """Compute deterministic checklist scores, audit evidence, and build gap list."""
         assessment_by_id = {item.activity_id: item for item in assessments}
@@ -92,7 +114,36 @@ class ChecklistService:
                     else "Evaluated from visit transcript."
                 )
 
-                # Deterministic evidence guardrail: supported classifications require evidence
+                # Rule 1: Do not inflate score by classifying omitted expected activities as NOT_APPLICABLE
+                if (
+                    status == ChecklistStatus.NOT_APPLICABLE_OR_INSUFFICIENT_EVIDENCE
+                    and internal_substatus == InternalChecklistSubstatus.NOT_APPLICABLE
+                    and activity_id not in GENUINELY_NOT_APPLICABLE_ACTIVITIES
+                ):
+                    status = ChecklistStatus.MISSED
+                    internal_substatus = InternalChecklistSubstatus.MISSED
+                    evidence = None
+                    audit_note = (
+                        "Reclassified from NOT_APPLICABLE to MISSED: expected sales activity omitted during visit."
+                    )
+                    rationale = f"{rationale} ({audit_note})"
+
+                # Rule 2: Promotional schemes require an actual communicated scheme, not just asking if one exists
+                if (
+                    activity_id == "promotional_schemes"
+                    and status == ChecklistStatus.COVERED_AND_ANSWERED
+                    and evidence is not None
+                    and SCHEME_QUESTION_ONLY_PATTERN.search(evidence)
+                    and not SCHEME_DETAIL_PATTERN.search(evidence)
+                ):
+                    status = ChecklistStatus.DISCUSSED_BUT_INCOMPLETE
+                    internal_substatus = InternalChecklistSubstatus.DISCUSSED_BUT_INCOMPLETE
+                    audit_note = (
+                        "Downgraded from COVERED_AND_ANSWERED: asking whether a scheme exists does not communicate an active scheme."
+                    )
+                    rationale = f"{rationale} ({audit_note})"
+
+                # Rule 3: Supported classifications require transcript evidence
                 if (
                     status
                     in (
@@ -131,6 +182,33 @@ class ChecklistService:
                 }
             )
 
+        # Rule 4: Distinguish current_demand (patient/customer/seasonal demand) vs product_movement (monthly sell-through)
+        row_by_id = {row["activity"]["id"]: row for row in interim_rows}
+        demand_row = row_by_id.get("current_demand")
+        movement_row = row_by_id.get("product_movement")
+        if (
+            demand_row
+            and movement_row
+            and demand_row["status"] == ChecklistStatus.COVERED_AND_ANSWERED
+            and demand_row["evidence"]
+            and movement_row["evidence"]
+            and _normalize_evidence_key(demand_row["evidence"])
+            == _normalize_evidence_key(movement_row["evidence"])
+            and MOVEMENT_ONLY_PATTERN.search(demand_row["evidence"])
+            and not DEMAND_DRIVER_PATTERN.search(demand_row["evidence"])
+        ):
+            demand_row["status"] = ChecklistStatus.DISCUSSED_BUT_INCOMPLETE
+            demand_row["internal_substatus"] = InternalChecklistSubstatus.DISCUSSED_BUT_INCOMPLETE
+            note = (
+                "Downgraded from COVERED_AND_ANSWERED: evidence reflects monthly product movement/sell-through without distinct customer/patient/seasonal demand drivers."
+            )
+            demand_row["audit_note"] = (
+                f"{demand_row['audit_note']} {note}".strip()
+                if demand_row["audit_note"]
+                else note
+            )
+            demand_row["rationale"] = f"{demand_row['rationale']} ({note})"
+
         results: List[ChecklistItemResult] = []
         gaps: List[ChecklistItemResult] = []
 
@@ -140,6 +218,7 @@ class ChecklistService:
         incomplete_count = 0
         missed_count = 0
         not_applicable_count = 0
+        insufficient_evidence_count = 0
 
         for row in interim_rows:
             activity = row["activity"]
@@ -169,6 +248,8 @@ class ChecklistService:
             if points is None:
                 max_applicable = 0.0
                 not_applicable_count += 1
+                if internal_substatus == InternalChecklistSubstatus.INSUFFICIENT_EVIDENCE:
+                    insufficient_evidence_count += 1
             else:
                 max_applicable = 1.0
                 applicable_points += max_applicable
@@ -207,6 +288,19 @@ class ChecklistService:
             else 0.0
         )
 
+        is_provisional_score = insufficient_evidence_count >= 1
+        requires_human_review = is_provisional_score or transcript_needs_review
+        score_status_note: Optional[str] = None
+        if is_provisional_score:
+            score_status_note = (
+                f"Provisional score: {insufficient_evidence_count} activity(ies) excluded due to "
+                "insufficient evidence; human review required."
+            )
+        elif transcript_needs_review:
+            score_status_note = (
+                "Transcript contains uncertain speech or quantities; human review recommended."
+            )
+
         summary = ChecklistScoringSummary(
             visit_score=visit_score,
             earned_points=round(earned_points, 2),
@@ -216,6 +310,10 @@ class ChecklistService:
             incomplete_count=incomplete_count,
             missed_count=missed_count,
             not_applicable_count=not_applicable_count,
+            insufficient_evidence_count=insufficient_evidence_count,
+            is_provisional_score=is_provisional_score,
+            requires_human_review=requires_human_review,
+            score_status_note=score_status_note,
         )
 
         return ChecklistEvaluationData(

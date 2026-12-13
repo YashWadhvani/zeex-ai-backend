@@ -11,6 +11,7 @@ from app.models.schemas import (
     CoachingData,
     CoachingPriority,
     CoachingRecommendation,
+    CoachingStrength,
     ConversationIntelligenceData,
     GeminiCoachingRecommendation,
     GeminiCoachingResponse,
@@ -41,6 +42,11 @@ UNGROUNDED_COMMERCIAL_CLAIM_PATTERNS = [
     re.compile(r"\border \d+\b.*\binstead of \d+\b", re.IGNORECASE),
 ]
 
+MISSED_CLAIM_PATTERN = re.compile(
+    r"\b(missed|did not|didn't|failed to|omitted|not discussed|never)\b",
+    re.IGNORECASE,
+)
+
 GENERIC_OPEN_QUESTIONS: Dict[str, str] = {
     "business_performance": "How has your overall store footfall and counter business been trending over the past few weeks?",
     "current_demand": "What kind of customer or prescription demand are you seeing most strongly in this category right now?",
@@ -60,7 +66,7 @@ DEFAULT_GENERIC_QUESTION = (
 
 
 class CoachingService:
-    """Generates prioritized, strictly evidence-grounded coaching recommendations."""
+    """Generates prioritized, strictly evidence-grounded coaching feedback (strengths + gaps)."""
 
     def __init__(self, gemini_client: Optional[GeminiClientWrapper] = None) -> None:
         self.gemini_client = gemini_client or GeminiClientWrapper()
@@ -90,7 +96,7 @@ class CoachingService:
         checklist: ChecklistEvaluationData,
         visit_id: Optional[str] = None,
     ) -> Tuple[CoachingData, Dict[str, Any]]:
-        """Generate grounded coaching and return (CoachingData, gemini_usage_meta)."""
+        """Generate grounded coaching and return (CoachingData, usage_meta)."""
         compact_transcript = {
             "primary_language": transcript.primary_language,
             "needs_human_review": transcript.needs_human_review,
@@ -98,6 +104,15 @@ class CoachingService:
         }
         compact_checklist = {
             "summary": checklist.summary.model_dump(),
+            "covered_items": [
+                {
+                    "activity_id": item.activity_id,
+                    "name": item.name,
+                    "evidence": item.evidence,
+                }
+                for item in checklist.items
+                if item.status == ChecklistStatus.COVERED_AND_ANSWERED
+            ],
             "gaps": [
                 {
                     "activity_id": g.activity_id,
@@ -121,14 +136,49 @@ class CoachingService:
             temperature=0.1,
         )
 
-        raw_recs = list(ai_response.recommendations)
-        if not raw_recs and checklist.gaps:
-            raw_recs = self._synthesize_fallback_gap_recommendations(checklist)
+        coaching_data = self.finalize_from_draft(
+            draft_coaching=ai_response,
+            transcript=transcript,
+            intelligence=intelligence,
+            checklist=checklist,
+            visit_id=visit_id,
+        )
+        return coaching_data, usage_meta
 
-        sorted_recs = sorted(raw_recs, key=lambda r: PRIORITY_ORDER.get(r.priority, 3))
+    def finalize_from_draft(
+        self,
+        *,
+        draft_coaching: GeminiCoachingResponse,
+        transcript: TranscriptData,
+        intelligence: ConversationIntelligenceData,
+        checklist: ChecklistEvaluationData,
+        visit_id: Optional[str] = None,
+    ) -> CoachingData:
+        """Apply deterministic grounding, strength checks, and checklist sync with zero LLM calls."""
+        item_by_id = {item.activity_id: item for item in checklist.items}
+        gap_by_activity = {gap.activity_id: gap for gap in checklist.gaps}
+
+        # Filter out contradictory recommendations claiming a COVERED_AND_ANSWERED item was missed
+        filtered_raw_recs = self._filter_contradictory_recommendations(
+            list(draft_coaching.recommendations),
+            item_by_id=item_by_id,
+        )
+
+        # Ensure any gap revealed by deterministic ChecklistService guardrails is covered
+        covered_gap_ids = {
+            r.activity_id for r in filtered_raw_recs if r.activity_id in gap_by_activity
+        }
+        missing_gaps = [g for g in checklist.gaps if g.activity_id not in covered_gap_ids]
+        if missing_gaps:
+            missing_eval = checklist.model_copy(update={"gaps": missing_gaps})
+            filtered_raw_recs.extend(self._synthesize_fallback_gap_recommendations(missing_eval))
+
+        if not filtered_raw_recs and checklist.gaps:
+            filtered_raw_recs = self._synthesize_fallback_gap_recommendations(checklist)
+
+        sorted_recs = sorted(filtered_raw_recs, key=lambda r: PRIORITY_ORDER.get(r.priority, 3))
 
         transcript_text_lower = (transcript.full_transcript or "").lower()
-        gap_by_activity = {gap.activity_id: gap for gap in checklist.gaps}
 
         recommendations: List[CoachingRecommendation] = []
         for idx, rec in enumerate(sorted_recs, start=1):
@@ -157,20 +207,85 @@ class CoachingService:
                 )
             )
 
+        strengths = self._build_grounded_strengths(
+            ai_strengths=list(draft_coaching.strengths),
+            checklist=checklist,
+        )
+
         high_count = sum(1 for r in recommendations if r.priority == CoachingPriority.HIGH)
         medium_count = sum(1 for r in recommendations if r.priority == CoachingPriority.MEDIUM)
         low_count = sum(1 for r in recommendations if r.priority == CoachingPriority.LOW)
 
-        coaching_data = CoachingData(
+        summary_text = (draft_coaching.coaching_summary or "").strip()
+        if not summary_text:
+            summary_text = "Coaching feedback grounded in transcript evidence and deterministic checklist gaps."
+
+        return CoachingData(
             visit_id=visit_id,
-            coaching_summary=ai_response.coaching_summary.strip(),
+            coaching_summary=summary_text,
+            strengths=strengths,
             total_recommendations=len(recommendations),
             high_priority_count=high_count,
             medium_priority_count=medium_count,
             low_priority_count=low_count,
             recommendations=recommendations,
         )
-        return coaching_data, usage_meta
+
+    @staticmethod
+    def _filter_contradictory_recommendations(
+        recs: List[GeminiCoachingRecommendation],
+        *,
+        item_by_id: Dict[str, Any],
+    ) -> List[GeminiCoachingRecommendation]:
+        """Prevent coaching from recommending an activity as missed if it was COVERED_AND_ANSWERED."""
+        filtered: List[GeminiCoachingRecommendation] = []
+        for rec in recs:
+            act_id = rec.activity_id or ""
+            item = item_by_id.get(act_id)
+            if item is not None and item.status == ChecklistStatus.COVERED_AND_ANSWERED:
+                # Never allow a recommendation claiming a covered activity was missed
+                if MISSED_CLAIM_PATTERN.search(rec.identified_gap or ""):
+                    continue
+                if rec.priority != CoachingPriority.LOW:
+                    continue
+            filtered.append(rec)
+        return filtered
+
+    @staticmethod
+    def _build_grounded_strengths(
+        *,
+        ai_strengths: List[CoachingStrength],
+        checklist: ChecklistEvaluationData,
+    ) -> List[CoachingStrength]:
+        covered_items = [
+            item
+            for item in checklist.items
+            if item.status == ChecklistStatus.COVERED_AND_ANSWERED and item.evidence
+        ]
+        covered_ids = {item.activity_id for item in covered_items}
+
+        valid_strengths = [
+            s
+            for s in ai_strengths
+            if s.evidence
+            and s.evidence.strip()
+            and (s.activity_id is None or s.activity_id in covered_ids)
+        ]
+        if valid_strengths:
+            return valid_strengths
+
+        # Deterministic fallback so completed behaviors are always recognized
+        synthesized: List[CoachingStrength] = []
+        for item in covered_items[:3]:
+            synthesized.append(
+                CoachingStrength(
+                    activity_id=item.activity_id,
+                    behavior=f"Effectively covered '{item.name}' during the store visit.",
+                    evidence=item.evidence or "",
+                    impact=item.rationale,
+                )
+            )
+        return synthesized
 
     @classmethod
     def _enforce_evidence_grounding(
@@ -189,6 +304,8 @@ class CoachingService:
 
         if checklist_gap is not None and checklist_gap.status == ChecklistStatus.MISSED:
             evidence = f"No discussion observed in transcript for '{checklist_gap.name}'."
+        elif checklist_gap is not None and checklist_gap.evidence and not evidence:
+            evidence = checklist_gap.evidence
 
         sanitized_fields: List[str] = []
 
